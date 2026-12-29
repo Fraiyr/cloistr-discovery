@@ -94,22 +94,34 @@ const minHealthHistoryForRecommendation = 48 * time.Hour
 // dropReasonForRelay); it only ranks the relay "a little lower" per R10/R21.
 const scoreAuthRequiredPenalty = 5
 
-// limitedAudiencePhrases are substrings (checked case-insensitively) that
-// commonly appear in a NIP-11 description when a relay serves only one app
-// or only a fixed list of event kinds, rather than general use by anyone.
-// This is a conservative, documented heuristic, not a classifier: it is
-// meant to catch phrasing operators actually use (see the examples in
-// TestDescriptionLimitsRelay), and err toward NOT dropping an ordinary
-// relay description it doesn't recognize.
+// limitedAudiencePhrases are whole words or phrases (matched
+// case-insensitively, on word boundaries) that commonly appear in a NIP-11
+// description when a relay serves only one app or only a fixed list of
+// event kinds, rather than general use by anyone. This is a conservative,
+// documented heuristic, not a classifier: it is meant to catch phrasing
+// operators actually use (see the examples in TestDescriptionLimitsRelay),
+// and err toward NOT dropping an ordinary relay description it doesn't
+// recognize. Whole words only: "exclusively Japanese-language" or
+// "rebroadcasts notes" must not drop an ordinary relay (review, !40).
 var limitedAudiencePhrases = []string{
 	"accepted kinds",
 	"only accepts",
 	"strictly for",
 	"exclusive",
-	"broadcast",
+	"broadcast relay",
 	"write-only",
 	"write-focused",
 }
+
+// limitedAudiencePhraseRegexp matches any of limitedAudiencePhrases as a
+// whole word or phrase.
+var limitedAudiencePhraseRegexp = func() *regexp.Regexp {
+	quoted := make([]string, len(limitedAudiencePhrases))
+	for i, p := range limitedAudiencePhrases {
+		quoted[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile(`(?i)\b(?:` + strings.Join(quoted, "|") + `)\b`)
+}()
 
 // limitedAudienceAppRegexp matches phrasing like "for the Fundstr app",
 // which says a relay serves one named application.
@@ -119,13 +131,8 @@ var limitedAudienceAppRegexp = regexp.MustCompile(`(?i)for the [a-zA-Z0-9][a-zA-
 // it only accepts certain event kinds or serves only one application. See
 // limitedAudiencePhrases for the exact (small, documented) heuristic.
 func descriptionLimitsRelay(description string) bool {
-	lower := strings.ToLower(description)
-	for _, phrase := range limitedAudiencePhrases {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
-	}
-	return limitedAudienceAppRegexp.MatchString(description)
+	return limitedAudiencePhraseRegexp.MatchString(description) ||
+		limitedAudienceAppRegexp.MatchString(description)
 }
 
 // dropReasonForRelay returns why a relay must never be offered in general
@@ -308,8 +315,12 @@ func (s *Server) RecommendRelaysHandler(w http.ResponseWriter, r *http.Request) 
 		// rank below.
 		stats, err := s.cache.GetUptimeStats(ctx, entry.URL)
 		if err != nil {
-			slog.Warn("failed to get uptime stats for recommendation, excluding relay", "url", entry.URL, "error", err)
-			continue
+			// The cache failed, not the relay. Skipping the relay would turn
+			// a cache blip into a 200 with a near-empty list (review, !40);
+			// say the recommendations are unavailable instead.
+			slog.Error("failed to get uptime stats for recommendation", "url", entry.URL, "error", err)
+			http.Error(w, "recommendations unavailable: relay history could not be read", http.StatusServiceUnavailable)
+			return
 		}
 		if stats.OldestCheckAt == nil || time.Since(*stats.OldestCheckAt) < minHealthHistoryForRecommendation {
 			continue
