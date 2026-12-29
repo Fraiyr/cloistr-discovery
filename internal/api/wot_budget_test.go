@@ -55,6 +55,7 @@ func TestRecommend_WoTIsBoundedAndPartial(t *testing.T) {
 	ctx := context.Background()
 
 	server.cache.SetRelayEntry(ctx, &cache.RelayEntry{URL: "wss://a.example", Name: "A", Health: "online", LastChecked: time.Now()}, time.Hour)
+	seedHealthHistory(t, ctx, server.cache, "wss://a.example", 100)
 
 	const user = "32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245"
 	follows := make([]string, 300)
@@ -142,6 +143,7 @@ func TestRecommend_ContactFetchNoAnswerIsPartial(t *testing.T) {
 	server.cfg.SeedRelays = []string{mutedRelay(t), mutedRelay(t)}
 	ctx := context.Background()
 	server.cache.SetRelayEntry(ctx, &cache.RelayEntry{URL: "wss://a.example", Health: "online", LastChecked: time.Now()}, time.Hour)
+	seedHealthHistory(t, ctx, server.cache, "wss://a.example", 100)
 	const user = "32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245"
 
 	w := httptest.NewRecorder()

@@ -1706,3 +1706,168 @@ func TestPrunePathVariants(t *testing.T) {
 		t.Error("other host path should survive (under cap)")
 	}
 }
+
+// TestRelayEntry_RestrictedWrites covers R10: the cache must keep the NIP-11
+// limitation.restricted_writes flag so the recommend handler can drop relays
+// that require approval or invitation to write. A cache entry written before
+// this field existed has no "restricted_writes" key in its JSON at all; it
+// must still decode cleanly with RestrictedWrites defaulting to false.
+func TestRelayEntry_RestrictedWrites(t *testing.T) {
+	client, _ := setupTestCache(t)
+	defer client.Close()
+
+	ctx := context.Background()
+
+	t.Run("round-trips true", func(t *testing.T) {
+		entry := &RelayEntry{
+			URL:              "wss://invite-only.example.com",
+			Health:           "online",
+			RestrictedWrites: true,
+		}
+		if err := client.SetRelayEntry(ctx, entry, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry() error: %v", err)
+		}
+
+		retrieved, err := client.GetRelayEntry(ctx, entry.URL)
+		if err != nil {
+			t.Fatalf("GetRelayEntry() error: %v", err)
+		}
+		if retrieved == nil {
+			t.Fatal("GetRelayEntry() returned nil")
+		}
+		if !retrieved.RestrictedWrites {
+			t.Error("RestrictedWrites = false, want true")
+		}
+	})
+
+	t.Run("round-trips false", func(t *testing.T) {
+		entry := &RelayEntry{
+			URL:              "wss://open-writes.example.com",
+			Health:           "online",
+			RestrictedWrites: false,
+		}
+		if err := client.SetRelayEntry(ctx, entry, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry() error: %v", err)
+		}
+
+		retrieved, err := client.GetRelayEntry(ctx, entry.URL)
+		if err != nil {
+			t.Fatalf("GetRelayEntry() error: %v", err)
+		}
+		if retrieved == nil {
+			t.Fatal("GetRelayEntry() returned nil")
+		}
+		if retrieved.RestrictedWrites {
+			t.Error("RestrictedWrites = true, want false")
+		}
+	})
+
+	t.Run("missing field on old cached JSON defaults to false", func(t *testing.T) {
+		key := "relay:wss://pre-existing.example.com"
+		// A record written before RestrictedWrites existed: no such key in
+		// the JSON at all, unlike the other bool fields which were already
+		// present.
+		oldJSON := `{"url":"wss://pre-existing.example.com","name":"Old Relay","health":"online","payment_required":false,"auth_required":false}`
+		if err := client.rdb.Set(ctx, key, oldJSON, time.Hour).Err(); err != nil {
+			t.Fatalf("failed to seed old-shape JSON: %v", err)
+		}
+
+		retrieved, err := client.GetRelayEntry(ctx, "wss://pre-existing.example.com")
+		if err != nil {
+			t.Fatalf("GetRelayEntry() error: %v", err)
+		}
+		if retrieved == nil {
+			t.Fatal("GetRelayEntry() returned nil")
+		}
+		if retrieved.RestrictedWrites {
+			t.Error("RestrictedWrites = true for pre-existing entry with no such field, want false")
+		}
+		if retrieved.Name != "Old Relay" {
+			t.Errorf("Name = %q, want %q (old entry should otherwise decode fine)", retrieved.Name, "Old Relay")
+		}
+	})
+}
+
+// TestGetUptimeStats_OldestCheckAt covers the data R10's recommend handler
+// needs to drop relays with fewer than 2 days of health-check history: the
+// timestamp of the oldest recorded check within the stats window.
+func TestGetUptimeStats_OldestCheckAt(t *testing.T) {
+	client, _ := setupTestCache(t)
+	defer client.Close()
+
+	ctx := context.Background()
+
+	t.Run("nil when there is no history", func(t *testing.T) {
+		stats, err := client.GetUptimeStats(ctx, "wss://never-checked.example.com")
+		if err != nil {
+			t.Fatalf("GetUptimeStats() error: %v", err)
+		}
+		if stats.OldestCheckAt != nil {
+			t.Errorf("OldestCheckAt = %v, want nil for a relay with no history", stats.OldestCheckAt)
+		}
+	})
+
+	t.Run("reflects the oldest recorded check", func(t *testing.T) {
+		url := "wss://long-history.example.com"
+		oldest := time.Now().Add(-72 * time.Hour).Truncate(time.Second)
+		middle := time.Now().Add(-36 * time.Hour).Truncate(time.Second)
+		newest := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
+
+		for _, check := range []struct {
+			ts      time.Time
+			success bool
+		}{
+			{oldest, true},
+			{middle, true},
+			{newest, false},
+		} {
+			if err := client.RecordHealthCheck(ctx, url, check.success, check.ts); err != nil {
+				t.Fatalf("RecordHealthCheck() error: %v", err)
+			}
+		}
+
+		stats, err := client.GetUptimeStats(ctx, url)
+		if err != nil {
+			t.Fatalf("GetUptimeStats() error: %v", err)
+		}
+		if stats.OldestCheckAt == nil {
+			t.Fatal("OldestCheckAt = nil, want the oldest recorded check")
+		}
+		if !stats.OldestCheckAt.Equal(oldest) {
+			t.Errorf("OldestCheckAt = %v, want %v", stats.OldestCheckAt, oldest)
+		}
+	})
+
+	t.Run("checks older than 30 days do not count as history", func(t *testing.T) {
+		url := "wss://stale-history.example.com"
+		tooOld := time.Now().Add(-40 * 24 * time.Hour)
+		recent := time.Now().Add(-10 * time.Hour)
+
+		// RecordHealthCheck prunes anything older than 30 days on write, so
+		// insert the recent check last to leave the too-old one in place
+		// only long enough to prove GetUptimeStats ignores it regardless.
+		if err := client.RecordHealthCheck(ctx, url, true, recent); err != nil {
+			t.Fatalf("RecordHealthCheck() error: %v", err)
+		}
+		// Bypass RecordHealthCheck's own pruning to simulate a stale entry
+		// that predates it, directly via the sorted set.
+		key := "relay:health:history:" + url
+		if err := client.rdb.ZAdd(ctx, key, redis.Z{
+			Score:  float64(tooOld.Unix()),
+			Member: "1:" + "stale",
+		}).Err(); err != nil {
+			t.Fatalf("failed to seed stale history: %v", err)
+		}
+
+		stats, err := client.GetUptimeStats(ctx, url)
+		if err != nil {
+			t.Fatalf("GetUptimeStats() error: %v", err)
+		}
+		if stats.OldestCheckAt == nil {
+			t.Fatal("OldestCheckAt = nil, want the recent check")
+		}
+		if stats.OldestCheckAt.Before(recent.Add(-time.Second)) {
+			t.Errorf("OldestCheckAt = %v, should not reach back past the 30-day window to %v", stats.OldestCheckAt, tooOld)
+		}
+	})
+}
