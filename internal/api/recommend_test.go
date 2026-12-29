@@ -714,6 +714,11 @@ func TestDescriptionLimitsRelay(t *testing.T) {
 		{"broadcasting is not a broadcast relay", "General relay, broadcasting to the wider network.", false},
 		{"inclusive is not exclusive", "An inclusive community relay for everyone.", false},
 		{"broadcast relay as a phrase", "A broadcast relay for one publisher.", true},
+		// Live 2026-12-29: these ranked in the top 10 though nobody else can write.
+		{"only the owner may write", "Personal relay. Write policy: only the owner may write; everyone may read.", true},
+		{"whitelisted community relay", "A whitelisted nostr relay for the Arabia community", true},
+		{"owner-only phrasing", "Owner-only writes, public reads.", true},
+		{"owner mentioned without a limit", "Run by its owner for everyone; anyone may write.", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -963,5 +968,58 @@ func TestRecommendRelaysHandler_HistoryReadErrorIsUnavailable(t *testing.T) {
 	server.RecommendRelaysHandler(w, httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d; want 503 when relay history cannot be read (body %q)", w.Code, w.Body.String())
+	}
+}
+
+// Live 2026-12-29: path aliases of one server took several of the top slots
+// (strfry.bonsai.com and strfry.bonsai.com/vertex-whiskey-yankee; the same
+// host with and without :443). A newcomer gets one slot per host: its best.
+func TestRecommendRelaysHandler_OneSlotPerHost(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	entries := []*cache.RelayEntry{
+		{URL: "wss://same.example.com", Name: "Same", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 20},
+		{URL: "wss://same.example.com/alias-one", Name: "Same alias", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 10},
+		{URL: "wss://same.example.com:443/alias-two", Name: "Same port", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 15},
+		{URL: "wss://other.example.com", Name: "Other", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 30},
+	}
+	for _, e := range entries {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+		seedHealthHistory(t, ctx, server.cache, e.URL, 100)
+	}
+
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil))
+	var resp RecommendationResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	var got []string
+	for _, r := range resp.Recommendations {
+		got = append(got, r.Relay.URL)
+	}
+	want := []string{"wss://same.example.com/alias-one", "wss://other.example.com"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("recommendations %v; want one per host, the fastest first: %v", got, want)
+	}
+	if resp.Total != 2 {
+		t.Errorf("total %d; want 2 (hosts, not URLs)", resp.Total)
+	}
+
+	// The directory itself still lists every address.
+	lw := httptest.NewRecorder()
+	server.RelaysHandler(lw, httptest.NewRequest(http.MethodGet, "/api/v1/relays?limit=50", nil))
+	var list struct {
+		Relays []cache.RelayEntry `json:"relays"`
+	}
+	if err := json.NewDecoder(lw.Body).Decode(&list); err != nil {
+		t.Fatalf("decode /relays: %v", err)
+	}
+	if len(list.Relays) != len(entries) {
+		t.Errorf("/relays listed %d addresses; want all %d", len(list.Relays), len(entries))
 	}
 }

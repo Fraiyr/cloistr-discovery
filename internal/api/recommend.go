@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -111,6 +112,13 @@ var limitedAudiencePhrases = []string{
 	"broadcast relay",
 	"write-only",
 	"write-focused",
+	// Write limited to the operator or a list (live 2026-12-29: these ranked
+	// in the top 10). Kept narrow: "owner" alone is not enough. The health
+	// check never writes, so there is no stronger signal than NIP-11
+	// limitation.restricted_writes, which these relays do not set.
+	"only the owner",
+	"owner-only",
+	"whitelisted",
 }
 
 // limitedAudiencePhraseRegexp matches any of limitedAudiencePhrases as a
@@ -385,6 +393,11 @@ func (s *Server) RecommendRelaysHandler(w http.ResponseWriter, r *http.Request) 
 		return ri.Score > rj.Score
 	})
 
+	// One slot per host (live 2026-12-29: path aliases of one server, and the
+	// same host with :443, took several of the top slots). Only the
+	// recommendations are thinned; /relays still lists every address.
+	recommendations = bestPerHost(recommendations)
+
 	// Apply limit
 	total := len(recommendations)
 	if len(recommendations) > limit {
@@ -472,4 +485,24 @@ func scoreRelay(entry *cache.RelayEntry, criteria RecommendationInputs) (int, []
 	}
 
 	return score, reasons
+}
+
+// bestPerHost keeps the first (best-ranked) recommendation for each host,
+// in order. The host ignores the path and the port, so wss://a.example,
+// wss://a.example/alias and wss://a.example:443/x count as one server.
+func bestPerHost(recs []RecommendedRelay) []RecommendedRelay {
+	seen := make(map[string]bool, len(recs))
+	out := recs[:0]
+	for _, r := range recs {
+		host := strings.ToLower(r.Relay.URL)
+		if u, err := url.Parse(r.Relay.URL); err == nil && u.Hostname() != "" {
+			host = strings.ToLower(u.Hostname())
+		}
+		if seen[host] {
+			continue
+		}
+		seen[host] = true
+		out = append(out, r)
+	}
+	return out
 }
