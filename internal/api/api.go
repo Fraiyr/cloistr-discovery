@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,13 @@ const (
 //   - community: filter by community name
 //   - search: case-insensitive substring of URL, name or description
 //   - payment: free or paid (by NIP-11 payment_required); any other value is a 400
+//   - sort: latency, uptime or name; orders ALL matches before paging (R7).
+//     Any other value is a 400. Missing the sorted field (unknown latency,
+//     no uptime history, no name) always sorts last, in either direction.
+//     Ties, and the no-sort-requested case, break by URL ascending so pages
+//     are stable across requests.
+//   - order: asc or desc; any other value is a 400. Default depends on sort:
+//     latency asc, uptime desc, name asc.
 //   - limit: maximum number of results (default 100, max 1000)
 //   - offset: number of results to skip for pagination
 func (s *Server) RelaysHandler(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +269,25 @@ func (s *Server) RelaysHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// sort/order (R7): validated up front like payment above, rather than
+	// silently ignored, so a typo in the UI's dropdown is visible instead of
+	// quietly returning an arbitrarily-ordered page.
+	sortBy := strings.ToLower(strings.TrimSpace(q.Get("sort")))
+	switch sortBy {
+	case "", "latency", "uptime", "name":
+	default:
+		http.Error(w, `sort must be "latency", "uptime" or "name"`, http.StatusBadRequest)
+		return
+	}
+
+	sortOrder := strings.ToLower(strings.TrimSpace(q.Get("order")))
+	switch sortOrder {
+	case "", "asc", "desc":
+	default:
+		http.Error(w, `order must be "asc" or "desc"`, http.StatusBadRequest)
+		return
+	}
+
 	// Get relay entries using batch retrieval
 	healthFilter := q.Get("health")
 	search := strings.ToLower(strings.TrimSpace(q.Get("search")))
@@ -293,6 +320,11 @@ func (s *Server) RelaysHandler(w http.ResponseWriter, r *http.Request) {
 		relays = append(relays, *entry)
 	}
 
+	// Order ALL matches before paging (R7) -- sorting only the page already
+	// sliced out would just reorder whichever entries happened to land on
+	// it, not the full match set.
+	sortRelays(relays, sortBy, sortOrder)
+
 	// Apply pagination
 	total := len(relays)
 	if offset >= total {
@@ -316,6 +348,79 @@ func (s *Server) RelaysHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+
+// sortRelays orders relays in place per R7: sortBy is "" (no sort
+// requested), "latency", "uptime" or "name"; order is "asc", "desc" or ""
+// (empty means the field's own default: latency asc, uptime desc, name
+// asc). Each field's "missing" case -- unknown latency (<=0), no uptime
+// history (nil), or no name -- sorts last regardless of direction. Ties,
+// and the no-sort case, break by URL ascending so repeated identical
+// requests, and pages past the first, are deterministic.
+func sortRelays(relays []cache.RelayEntry, sortBy, order string) {
+	switch sortBy {
+	case "latency":
+		desc := order == "desc" // default: asc
+		sort.Slice(relays, func(i, j int) bool {
+			a, b := relays[i], relays[j]
+			return lessWithMissing(a.LatencyMs > 0, b.LatencyMs > 0, a.LatencyMs-b.LatencyMs, desc, a.URL, b.URL)
+		})
+	case "uptime":
+		desc := order != "asc" // default: desc
+		sort.Slice(relays, func(i, j int) bool {
+			a, b := relays[i], relays[j]
+			cmp := 0
+			if a.UptimePercent != nil && b.UptimePercent != nil {
+				switch {
+				case *a.UptimePercent < *b.UptimePercent:
+					cmp = -1
+				case *a.UptimePercent > *b.UptimePercent:
+					cmp = 1
+				}
+			}
+			return lessWithMissing(a.UptimePercent != nil, b.UptimePercent != nil, cmp, desc, a.URL, b.URL)
+		})
+	case "name":
+		desc := order == "desc" // default: asc
+		sort.Slice(relays, func(i, j int) bool {
+			an := strings.ToLower(strings.TrimSpace(relays[i].Name))
+			bn := strings.ToLower(strings.TrimSpace(relays[j].Name))
+			cmp := strings.Compare(an, bn)
+			return lessWithMissing(an != "", bn != "", cmp, desc, relays[i].URL, relays[j].URL)
+		})
+	default:
+		// No sort requested: today's order is whatever the cache scan
+		// returned, which is arbitrary and reshuffles between requests.
+		// Falling back to URL ascending keeps paging stable.
+		sort.Slice(relays, func(i, j int) bool {
+			return relays[i].URL < relays[j].URL
+		})
+	}
+}
+
+// lessWithMissing is the "less" comparator for a sort.Slice ordering two
+// entries by one field, where that field may be missing on either side.
+// aHas/bHas report whether the field is present; cmp is the ordinary
+// ascending comparison of the two values when both are present (negative if
+// a<b, positive if a>b, zero if equal) -- its sign only matters when both
+// aHas and bHas are true. An entry missing the field always sorts last,
+// regardless of desc. Ties (including both missing) break by URL ascending.
+func lessWithMissing(aHas, bHas bool, cmp int, desc bool, urlA, urlB string) bool {
+	switch {
+	case !aHas && !bHas:
+		return urlA < urlB
+	case !aHas:
+		return false
+	case !bHas:
+		return true
+	case cmp != 0:
+		if desc {
+			return cmp > 0
+		}
+		return cmp < 0
+	default:
+		return urlA < urlB
+	}
+}
 
 // maxSearchLen bounds the search term; longer input is truncated.
 const maxSearchLen = 200
