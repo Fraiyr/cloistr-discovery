@@ -46,8 +46,9 @@ type NIP11Info struct {
 	Software      string `json:"software"`
 	Version       string `json:"version"`
 	Limitation    struct {
-		AuthRequired    bool `json:"auth_required"`
-		PaymentRequired bool `json:"payment_required"`
+		AuthRequired     bool `json:"auth_required"`
+		PaymentRequired  bool `json:"payment_required"`
+		RestrictedWrites bool `json:"restricted_writes"`
 	} `json:"limitation"`
 
 	// Extended fields for relay-based segregation (may be absent from most relays)
@@ -752,6 +753,7 @@ func (m *Monitor) checkRelayWithClient(ctx context.Context, relayURL string, cli
 		LastChecked:      time.Now(),
 		PaymentRequired:  info.Limitation.PaymentRequired,
 		AuthRequired:     info.Limitation.AuthRequired,
+		RestrictedWrites: info.Limitation.RestrictedWrites,
 		ContentPolicy:    info.ContentPolicy,
 		Moderation:       info.Moderation,
 		ModerationPolicy: info.ModerationPolicy,
