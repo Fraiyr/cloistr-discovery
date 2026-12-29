@@ -99,7 +99,7 @@ func (s *Server) RelayPrefsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Cache miss - fetch from relay
-	relays, source, fetchErr := s.fetchRelayPrefs(ctx, pubkey)
+	relays, source, settled, fetchErr := s.fetchRelayPrefs(ctx, pubkey)
 	if fetchErr != nil {
 		// The relay did not answer, so whether the user has preferences is
 		// unknown. Answering (and caching) "default" would tell every client
@@ -132,8 +132,12 @@ func (s *Server) RelayPrefsHandler(w http.ResponseWriter, r *http.Request) {
 			Write: r.Write,
 		}
 	}
-	if err := s.cache.SetRelayPrefs(ctx, cacheEntry); err != nil {
-		slog.Error("failed to cache relay prefs", "pubkey", pubkey, "error", err)
+	// An answer given while a relay was silent is not cached: that relay may
+	// hold the list, and the next request should ask it again.
+	if settled {
+		if err := s.cache.SetRelayPrefs(ctx, cacheEntry); err != nil {
+			slog.Error("failed to cache relay prefs", "pubkey", pubkey, "error", err)
+		}
 	}
 
 	resp := RelayPrefsResponse{
@@ -151,8 +155,21 @@ func (s *Server) RelayPrefsHandler(w http.ResponseWriter, r *http.Request) {
 // Asks the prefs relay for kind:30078 d=cloistr-relays, then kind:10002
 // (NIP-65); then uses a crawled NIP-65 list, then asks the popular (seed)
 // relays for one. Returns an empty list with source="default" only when the
-// relays asked answered with nothing, and an error when they did not answer.
-func (s *Server) fetchRelayPrefs(ctx context.Context, pubkey string) ([]RelayPrefsEntry, string, error) {
+// relays asked answered with nothing, and an error when too few answered to
+// say. settled is false when the answer was given while some popular relay
+// was silent; such an answer must not be cached.
+//
+// Popular relays: any list found wins (the newest). With none found, "no
+// list" needs a strict majority of them to have answered; fewer is an error.
+// Production 2026-12-29: with damus down, requiring all three made every
+// lookup 503.
+func (s *Server) fetchRelayPrefs(ctx context.Context, pubkey string) (relays []RelayPrefsEntry, source string, settled bool, err error) {
+	relays, source, err = s.fetchRelayPrefsFrom(ctx, pubkey, &settled)
+	return relays, source, settled, err
+}
+
+func (s *Server) fetchRelayPrefsFrom(ctx context.Context, pubkey string, settled *bool) ([]RelayPrefsEntry, string, error) {
+	*settled = true
 	fetchCtx, cancel := context.WithTimeout(ctx, relayPrefsFetchTimeout)
 	defer cancel()
 
@@ -208,10 +225,17 @@ func (s *Server) fetchRelayPrefs(ctx context.Context, pubkey string) ([]RelayPre
 		return relays, "nip65", nil
 	}
 	if len(failed) > 0 {
-		// A relay that did not answer may hold the list, so "no list" is not
-		// known. (Production 2026-12-01: lists only on nos.lol came back as
-		// "default" while nos.lol was failing.)
-		return nil, "default", fmt.Errorf("nip65: %d of %d popular relays did not answer", len(failed), asked)
+		// A relay that did not answer may hold the list. (Production
+		// 2026-12-01: lists only on nos.lol came back as "default" while
+		// nos.lol was failing.) So "no list" needs most relays to have
+		// answered, and even then it is not cached.
+		answered := asked - len(failed)
+		if answered*2 <= asked {
+			return nil, "default", fmt.Errorf("nip65: %d of %d popular relays did not answer", len(failed), asked)
+		}
+		*settled = false
+		slog.Info("relay prefs: no list, answered by a majority", "pubkey", pubkey, "silent", len(failed), "asked", asked)
+		return nil, "default", nil
 	}
 
 	// Every relay asked answered with nothing

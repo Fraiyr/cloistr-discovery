@@ -184,3 +184,55 @@ func TestRelayPrefs_SomePopularRelayFailedIsUnavailable(t *testing.T) {
 		t.Errorf("a partly unanswered fallback was cached with source %q", cached.Source)
 	}
 }
+
+// Production 2026-12-29: every /relay-prefs answered 503 because one of the
+// three popular relays (damus) was down: any silent relay made the answer
+// "unknown". When most relays answered, their answer stands.
+
+// A list held by a relay that answered is served even though another relay
+// is silent.
+func TestRelayPrefs_OneSilentRelayStillServesAList(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	list := signedRelayList(t, "wss://mine.example")
+	server.cfg.PrefsRelayURL = eoseOnlyRelay(t)
+	server.cfg.SeedRelays = []string{eventRelay(t, list), eoseOnlyRelay(t), unreachableRelayURL(t)}
+
+	code, resp := getPrefs(t, server, list.PubKey)
+	if code != http.StatusOK || resp.Source != "nip65" || len(resp.Relays) != 1 || resp.Relays[0].URL != "wss://mine.example" {
+		t.Fatalf("status %d source %q relays %v; want 200 nip65 [wss://mine.example]", code, resp.Source, resp.Relays)
+	}
+}
+
+// Two of three answered with nothing: "no list" is the answer (200 default),
+// but it is not cached, because the silent relay may hold one.
+func TestRelayPrefs_MajorityAnsweredNothingIsDefaultUncached(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	const pubkey = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	server.cfg.PrefsRelayURL = eoseOnlyRelay(t)
+	server.cfg.SeedRelays = []string{eoseOnlyRelay(t), eoseOnlyRelay(t), unreachableRelayURL(t)}
+
+	code, resp := getPrefs(t, server, pubkey)
+	if code != http.StatusOK || resp.Source != "default" || len(resp.Relays) != 0 {
+		t.Fatalf("status %d source %q; want 200 default with no relays when 2 of 3 answered nothing", code, resp.Source)
+	}
+	if cached, _ := server.cache.GetRelayPrefs(context.Background(), pubkey); cached != nil {
+		t.Errorf("an answer with a silent relay was cached with source %q", cached.Source)
+	}
+}
+
+// Half is not a majority: one of two silent stays 503 (see
+// TestRelayPrefs_SomePopularRelayFailedIsUnavailable); so does one of three
+// answering.
+func TestRelayPrefs_MinorityAnsweredIsUnavailable(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	const pubkey = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	server.cfg.PrefsRelayURL = eoseOnlyRelay(t)
+	server.cfg.SeedRelays = []string{eoseOnlyRelay(t), unreachableRelayURL(t), unreachableRelayURL(t)}
+
+	if code, _ := getPrefs(t, server, pubkey); code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d; want 503 when only 1 of 3 answered", code)
+	}
+}
