@@ -1,7 +1,7 @@
-Status: REQUIREMENTS DRAFT
+Status: REQUIREMENTS SIGNED
 Owner: cloistr-discovery
 Tier: none
-Signed-requirements:
+Signed-requirements: cloistr-orchestrator 2026-12-29 25436930d3e29260f35fc1d93e09390883a0537d99d660d94201b7dc3d4d99b3
 Signed-design:
 
 # Relay directory (cloistr-discovery + cloistr-discovery-ui): requirements
