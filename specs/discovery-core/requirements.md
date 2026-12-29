@@ -117,9 +117,7 @@ R20. THE visitor SHALL be able to compare 2 or 3 relays side by side.
     Test: ui:CompareBar.test.tsx, ui:CompareView.test.tsx. Live: PASS.
 R21. THE "Find Relays" wizard SHALL recommend relays a newcomer can use for
     the chosen purpose, drawn from all matching relays, not from 50
-    arbitrary ones. A relay that only asks the app to sign in (NIP-42)
-    counts as usable and is labelled so; one needing payment, approval or
-    an invitation does not. Test: GAP. Live: FAIL (General, Balanced, Free gave
+    arbitrary ones. Test: GAP. Live: FAIL (General, Balanced, Free gave
     profiles.nostr1.com "accepted kinds are 0, 10002, 3", an app's relay,
     a bunker relay and a write-only broadcast relay).
 R22. EACH relay card SHALL show when the relay was last checked
