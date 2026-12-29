@@ -708,6 +708,12 @@ func TestDescriptionLimitsRelay(t *testing.T) {
 		{"plain software-name description", "Damus strfry relay", false},
 		{"empty description", "", false},
 		{"mentions an app without the narrowing phrase", "Works great with the Fundstr app, among many others.", false},
+		// Review of !40: substrings dropped ordinary relays.
+		{"exclusively is not exclusive", "A relay exclusively Japanese-language, open to all.", false},
+		{"rebroadcast is not a broadcast relay", "Public relay; we rebroadcast notes to other relays.", false},
+		{"broadcasting is not a broadcast relay", "General relay, broadcasting to the wider network.", false},
+		{"inclusive is not exclusive", "An inclusive community relay for everyone.", false},
+		{"broadcast relay as a phrase", "A broadcast relay for one publisher.", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -929,5 +935,33 @@ func TestRecommendRelaysHandler_AuthRequiredRelayStaysRanked(t *testing.T) {
 	}
 	if cloistrRec.Score >= twinRec.Score {
 		t.Errorf("relay.cloistr.xyz (auth) scored %d, should be a little lower than its no-auth twin's %d", cloistrRec.Score, twinRec.Score)
+	}
+}
+
+// Review of !40: a cache error reading one relay's history skipped that
+// relay, so a Redis blip gave 200 with a near-empty list. It is a 503.
+func TestRecommendRelaysHandler_HistoryReadErrorIsUnavailable(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	ok := &cache.RelayEntry{URL: "wss://ok.example.com", Name: "OK", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	broken := &cache.RelayEntry{URL: "wss://broken.example.com", Name: "Broken", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	for _, e := range []*cache.RelayEntry{ok, broken} {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+	}
+	seedHealthHistory(t, ctx, server.cache, ok.URL, 100)
+	// A plain string where the history sorted set should be: ZRANGEBYSCORE
+	// fails with WRONGTYPE, as a failing cache would.
+	if err := mr.Set("relay:health:history:"+broken.URL, "not-a-zset"); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d; want 503 when relay history cannot be read (body %q)", w.Code, w.Body.String())
 	}
 }
