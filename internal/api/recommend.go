@@ -4,7 +4,9 @@ package api
 import (
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +29,13 @@ type RecommendedRelay struct {
 	Score           int              `json:"score"`
 	Reasons         []string         `json:"reasons"`
 	NetworkPresence int              `json:"network_presence,omitempty"` // Number of follows using this relay
+	// AsksSignIn is true when the relay requires NIP-42 auth. Never a
+	// reason to drop a relay (R10/R21); the website uses this to label it
+	// "asks your app to sign in".
+	AsksSignIn bool `json:"asks_sign_in,omitempty"`
+	// Uptime7d is the relay's 7-day uptime percentage, the primary sort key
+	// for recommendations (R10/R21: "7-day uptime, then latency").
+	Uptime7d *float64 `json:"uptime_7d,omitempty"`
 }
 
 // RecommendationInputs captures the criteria used for recommendations.
@@ -74,6 +83,101 @@ const (
 	scoreWoTNetworkBonus  = 30 // Bonus if >10% of follows use relay
 	scoreWoTMajorityBonus = 50 // Bonus if >25% of follows use relay
 )
+
+// minHealthHistoryForRecommendation is R10's "fewer than 2 days of checks"
+// cutoff for general recommendations: a relay newly added to the directory
+// has no track record yet, so it is not offered to a newcomer.
+const minHealthHistoryForRecommendation = 48 * time.Hour
+
+// scoreAuthRequiredPenalty is a small, non-exclusionary penalty for relays
+// that require NIP-42 sign-in. auth_required is never a drop reason (see
+// dropReasonForRelay); it only ranks the relay "a little lower" per R10/R21.
+const scoreAuthRequiredPenalty = 5
+
+// limitedAudiencePhrases are whole words or phrases (matched
+// case-insensitively, on word boundaries) that commonly appear in a NIP-11
+// description when a relay serves only one app or only a fixed list of
+// event kinds, rather than general use by anyone. This is a conservative,
+// documented heuristic, not a classifier: it is meant to catch phrasing
+// operators actually use (see the examples in TestDescriptionLimitsRelay),
+// and err toward NOT dropping an ordinary relay description it doesn't
+// recognize. Whole words only: "exclusively Japanese-language" or
+// "rebroadcasts notes" must not drop an ordinary relay (review, !40).
+var limitedAudiencePhrases = []string{
+	"accepted kinds",
+	"only accepts",
+	"strictly for",
+	"exclusive",
+	"broadcast relay",
+	"write-only",
+	"write-focused",
+}
+
+// limitedAudiencePhraseRegexp matches any of limitedAudiencePhrases as a
+// whole word or phrase.
+var limitedAudiencePhraseRegexp = func() *regexp.Regexp {
+	quoted := make([]string, len(limitedAudiencePhrases))
+	for i, p := range limitedAudiencePhrases {
+		quoted[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile(`(?i)\b(?:` + strings.Join(quoted, "|") + `)\b`)
+}()
+
+// limitedAudienceAppRegexp matches phrasing like "for the Fundstr app",
+// which says a relay serves one named application.
+var limitedAudienceAppRegexp = regexp.MustCompile(`(?i)for the [a-zA-Z0-9][a-zA-Z0-9 .'-]{0,30} app\b`)
+
+// descriptionLimitsRelay reports whether a relay's NIP-11 description says
+// it only accepts certain event kinds or serves only one application. See
+// limitedAudiencePhrases for the exact (small, documented) heuristic.
+func descriptionLimitsRelay(description string) bool {
+	return limitedAudiencePhraseRegexp.MatchString(description) ||
+		limitedAudienceAppRegexp.MatchString(description)
+}
+
+// dropReasonForRelay returns why a relay must never be offered in general
+// recommendations, or "" if there is no such reason. Per R10/R21:
+// payment_required, limitation.restricted_writes (needs approval or
+// invitation), and a description that limits the relay to one app or a
+// fixed list of kinds are all drop reasons. auth_required alone is NOT:
+// see scoreAuthRequiredPenalty and asksSignIn instead.
+func dropReasonForRelay(entry *cache.RelayEntry) string {
+	switch {
+	case entry.PaymentRequired:
+		return "payment_required"
+	case entry.RestrictedWrites:
+		return "restricted_writes"
+	case descriptionLimitsRelay(entry.Description):
+		return "limited_audience_description"
+	default:
+		return ""
+	}
+}
+
+// asksSignIn reports whether a relay requires NIP-42 auth. Exposed on the
+// response as "asks_sign_in" so the website can label it, per R10/R21; it
+// is never a reason to drop a relay.
+func asksSignIn(entry *cache.RelayEntry) bool {
+	return entry.AuthRequired
+}
+
+// uptimeOrZero treats a relay with no 7-day uptime data as the lowest
+// possible rank, without a nil-pointer panic in the sort comparator.
+func uptimeOrZero(u *float64) float64 {
+	if u == nil {
+		return 0
+	}
+	return *u
+}
+
+// latencyRankValue treats unknown latency (<=0) as the worst possible rank
+// for sorting, instead of sorting it first as "0 ms".
+func latencyRankValue(ms int) int {
+	if ms <= 0 {
+		return math.MaxInt32
+	}
+	return ms
+}
 
 // RecommendRelaysHandler handles GET /api/v1/relays/recommend
 // Query params:
@@ -198,6 +302,30 @@ func (s *Server) RecommendRelaysHandler(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 
+		// R10/R21: never recommend a relay a newcomer cannot use without
+		// someone else's say-so (payment, restricted writes, or a
+		// description that limits it to one app or a fixed list of kinds).
+		if dropReasonForRelay(entry) != "" {
+			continue
+		}
+
+		// R10/R21: drop relays with fewer than 2 days of health-check
+		// history. A newcomer shouldn't be pointed to a relay with no
+		// track record yet. This also gives us the 7-day uptime used to
+		// rank below.
+		stats, err := s.cache.GetUptimeStats(ctx, entry.URL)
+		if err != nil {
+			// The cache failed, not the relay. Skipping the relay would turn
+			// a cache blip into a 200 with a near-empty list (review, !40);
+			// say the recommendations are unavailable instead.
+			slog.Error("failed to get uptime stats for recommendation", "url", entry.URL, "error", err)
+			http.Error(w, "recommendations unavailable: relay history could not be read", http.StatusServiceUnavailable)
+			return
+		}
+		if stats.OldestCheckAt == nil || time.Since(*stats.OldestCheckAt) < minHealthHistoryForRecommendation {
+			continue
+		}
+
 		// Apply exclusion filters
 		if criteria.ExcludeAuth && entry.AuthRequired {
 			continue
@@ -237,12 +365,24 @@ func (s *Server) RecommendRelaysHandler(w http.ResponseWriter, r *http.Request) 
 			Score:           score,
 			Reasons:         reasons,
 			NetworkPresence: networkPresence,
+			AsksSignIn:      asksSignIn(entry),
+			Uptime7d:        stats.Uptime7d,
 		})
 	}
 
-	// Sort by score descending
+	// R10/R21: rank by 7-day uptime, then latency; the point score (NIP,
+	// region, and WoT bonuses) only breaks remaining ties.
 	sort.Slice(recommendations, func(i, j int) bool {
-		return recommendations[i].Score > recommendations[j].Score
+		ri, rj := recommendations[i], recommendations[j]
+		ui, uj := uptimeOrZero(ri.Uptime7d), uptimeOrZero(rj.Uptime7d)
+		if ui != uj {
+			return ui > uj
+		}
+		li, lj := latencyRankValue(ri.Relay.LatencyMs), latencyRankValue(rj.Relay.LatencyMs)
+		if li != lj {
+			return li < lj
+		}
+		return ri.Score > rj.Score
 	})
 
 	// Apply limit
@@ -316,8 +456,13 @@ func scoreRelay(entry *cache.RelayEntry, criteria RecommendationInputs) (int, []
 		reasons = append(reasons, "region_match")
 	}
 
-	// Free access bonuses
-	if !entry.AuthRequired {
+	// Sign-in: auth_required is never a barrier (R10/R21). It ranks a
+	// relay a little lower via a small penalty instead of denying it the
+	// no-auth bonus outright, and flags it so the caller can label it.
+	if entry.AuthRequired {
+		score -= scoreAuthRequiredPenalty
+		reasons = append(reasons, "asks_sign_in")
+	} else {
 		score += scoreNoAuth
 		reasons = append(reasons, "no_auth_required")
 	}

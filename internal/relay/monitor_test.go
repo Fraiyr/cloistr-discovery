@@ -688,6 +688,93 @@ func TestMonitor_CheckRelay(t *testing.T) {
 	})
 }
 
+// TestMonitor_CheckRelay_RestrictedWrites covers R10: a NIP-11 document's
+// limitation.restricted_writes flag must reach the cached RelayEntry, so the
+// recommend handler can drop relays that require approval or invitation to
+// write. A relay that omits the field entirely must still parse with
+// RestrictedWrites false.
+func TestMonitor_CheckRelay_RestrictedWrites(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("limitation.restricted_writes true reaches the cached entry", func(t *testing.T) {
+		nip11Info := NIP11Info{Name: "Invite Only Relay"}
+		nip11Info.Limitation.RestrictedWrites = true
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/nostr+json")
+			json.NewEncoder(w).Encode(nip11Info)
+		}))
+		defer ts.Close()
+
+		monitor, _, _ := setupTestMonitor(t, nil)
+		monitor.client.Transport = &transportOverride{testServerURL: ts.URL}
+
+		entry, err := monitor.checkRelay(ctx, "wss://invite-only.relay")
+		if err != nil {
+			t.Fatalf("checkRelay() error: %v", err)
+		}
+		if !entry.RestrictedWrites {
+			t.Error("entry.RestrictedWrites = false, want true")
+		}
+	})
+
+	t.Run("field absent from the NIP-11 document defaults to false", func(t *testing.T) {
+		// Raw JSON with no "limitation" object at all, like many real relays.
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/nostr+json")
+			w.Write([]byte(`{"name":"Plain Relay","supported_nips":[1,11]}`))
+		}))
+		defer ts.Close()
+
+		monitor, _, _ := setupTestMonitor(t, nil)
+		monitor.client.Transport = &transportOverride{testServerURL: ts.URL}
+
+		entry, err := monitor.checkRelay(ctx, "wss://plain.relay")
+		if err != nil {
+			t.Fatalf("checkRelay() error: %v", err)
+		}
+		if entry.RestrictedWrites {
+			t.Error("entry.RestrictedWrites = true, want false when the NIP-11 document has no limitation object")
+		}
+	})
+
+	// relayCloistrXyzNIP11 is the real document served by relay.cloistr.xyz,
+	// fetched 2026-12-29 via:
+	//   curl -s -H 'Accept: application/nostr+json' https://relay.cloistr.xyz
+	// It is auth_required but NOT restricted_writes, and must parse that way:
+	// auth alone is not "restricted writes".
+	t.Run("relay.cloistr.xyz's real document parses auth_required without restricted_writes", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/nostr+json")
+			w.Write([]byte(relayCloistrXyzNIP11JSON))
+		}))
+		defer ts.Close()
+
+		monitor, _, _ := setupTestMonitor(t, nil)
+		monitor.client.Transport = &transportOverride{testServerURL: ts.URL}
+
+		entry, err := monitor.checkRelay(ctx, "wss://relay.cloistr.xyz")
+		if err != nil {
+			t.Fatalf("checkRelay() error: %v", err)
+		}
+		if !entry.AuthRequired {
+			t.Error("entry.AuthRequired = false, want true")
+		}
+		if entry.PaymentRequired {
+			t.Error("entry.PaymentRequired = true, want false")
+		}
+		if entry.RestrictedWrites {
+			t.Error("entry.RestrictedWrites = true, want false")
+		}
+	})
+}
+
+// relayCloistrXyzNIP11JSON is the real NIP-11 document served by
+// relay.cloistr.xyz, captured 2026-12-29 (see the test above for the exact
+// curl command). Used verbatim as a fixture so the auth-is-not-a-barrier
+// behavior (R10/R21) is tested against production data, not a stand-in.
+const relayCloistrXyzNIP11JSON = `{"name":"Cloistr Relay","description":"Cloistr Nostr relay - built with khatru","pubkey":"ac16282f720514d926a57b5c13f02d1f4e32bd6fe3e00f713f50964571685f62","contact":"lockesmith@cloistr.xyz","supported_nips":[1,9,11,13,17,22,33,40,42,45,46,50,57,59,70,86,94],"software":"https://git.aegis-hq.xyz/coldforge/cloistr-relay","version":"6f1b70c9","limitation":{"max_message_length":512000,"created_at_lower_limit":0,"created_at_upper_limit":300,"auth_required":true,"payment_required":false,"restricted_writes":false},"icon":"","banner":""}`
+
 func TestMonitor_ConcurrentAccess(t *testing.T) {
 	monitor, _, _ := setupTestMonitor(t, nil)
 

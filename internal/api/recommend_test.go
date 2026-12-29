@@ -11,6 +11,27 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-discovery/internal/cache"
 )
 
+// seedHealthHistory records enough health-check history for url to clear
+// the "at least 2 days of checks" gate R10 puts on general recommendations
+// (see minHealthHistoryForRecommendation in recommend.go), while producing a
+// specific 7-day uptime percentage so ranking-order tests are deterministic.
+// pctSuccess must be a multiple of 10 (10 checks spread over 3 days).
+func seedHealthHistory(t *testing.T, ctx context.Context, c *cache.Client, url string, pctSuccess int) {
+	t.Helper()
+	const totalChecks = 10
+	successes := totalChecks * pctSuccess / 100
+	now := time.Now()
+	for i := 0; i < totalChecks; i++ {
+		// Spaced 8h apart: the oldest check lands 72h (3 days) in the past,
+		// comfortably past the 48h minimum.
+		ts := now.Add(-time.Duration(totalChecks-i) * 8 * time.Hour)
+		success := i < successes
+		if err := c.RecordHealthCheck(ctx, url, success, ts); err != nil {
+			t.Fatalf("seedHealthHistory(%s): %v", url, err)
+		}
+	}
+}
+
 func TestRecommendRelaysHandler(t *testing.T) {
 	server, mr := setupTestServer(t)
 	defer mr.Close()
@@ -83,6 +104,18 @@ func TestRecommendRelaysHandler(t *testing.T) {
 	server.cache.SetRelayEntry(ctx, relayPaid, time.Hour)
 	server.cache.SetRelayEntry(ctx, relayAuth, time.Hour)
 
+	// R10 drops any relay with fewer than 2 days of health-check history, so
+	// every relay these subtests expect to see recommended needs history.
+	// Distinct uptime percentages make the "ranked by 7-day uptime, then
+	// latency" order deterministic and checkable below. relayPaid is left
+	// without history: it is dropped unconditionally on payment_required
+	// regardless, and relayOffline is dropped on health before the history
+	// check even runs.
+	seedHealthHistory(t, ctx, server.cache, relayFast.URL, 100)
+	seedHealthHistory(t, ctx, server.cache, relayAuth.URL, 90)
+	seedHealthHistory(t, ctx, server.cache, relayMedium.URL, 80)
+	seedHealthHistory(t, ctx, server.cache, relayDegraded.URL, 60)
+
 	tests := []struct {
 		name           string
 		method         string
@@ -99,23 +132,38 @@ func TestRecommendRelaysHandler(t *testing.T) {
 			wantStatusCode: http.StatusMethodNotAllowed,
 		},
 		{
-			name:           "default returns online/degraded relays sorted by score",
+			// R10: a relay a newcomer cannot freely use (payment required)
+			// is never recommended, no matter the score it would otherwise
+			// earn. relayPaid is online with the lowest latency of all the
+			// fixtures, so this also guards against score-only sorting
+			// sneaking it back to the top.
+			name:           "default returns usable relays ranked by 7-day uptime then latency",
 			method:         http.MethodGet,
 			queryParams:    "",
 			wantStatusCode: http.StatusOK,
-			wantMinResults: 5, // All except offline
-			wantMaxResults: 5,
+			wantMinResults: 4, // All except offline (health) and paid (R10)
+			wantMaxResults: 4,
 			checkResults: func(t *testing.T, resp RecommendationResponse) {
-				// Verify offline relay is excluded
 				for _, rec := range resp.Recommendations {
 					if rec.Relay.Health == "offline" {
 						t.Error("offline relay should be excluded from recommendations")
 					}
+					if rec.Relay.PaymentRequired {
+						t.Error("a relay that requires payment should never be recommended (R10)")
+					}
 				}
-				// Verify sorted by score descending
+				// Verify sorted by 7-day uptime descending, then latency
+				// ascending on ties (R10/R21), not by the point score.
 				for i := 1; i < len(resp.Recommendations); i++ {
-					if resp.Recommendations[i].Score > resp.Recommendations[i-1].Score {
-						t.Errorf("results not sorted by score: index %d has higher score than %d", i, i-1)
+					prev, cur := resp.Recommendations[i-1], resp.Recommendations[i]
+					prevUptime, curUptime := uptimeOrZero(prev.Uptime7d), uptimeOrZero(cur.Uptime7d)
+					if curUptime > prevUptime {
+						t.Errorf("not sorted by 7-day uptime: index %d (%.0f%%) ranks above %d (%.0f%%)",
+							i, curUptime, i-1, prevUptime)
+						continue
+					}
+					if curUptime == prevUptime && cur.Relay.LatencyMs < prev.Relay.LatencyMs {
+						t.Errorf("tied on uptime but not sorted by latency ascending at index %d", i)
 					}
 				}
 			},
@@ -131,9 +179,9 @@ func TestRecommendRelaysHandler(t *testing.T) {
 				if len(resp.Recommendations) != 3 {
 					t.Errorf("expected 3 results, got %d", len(resp.Recommendations))
 				}
-				// Total should still reflect all matching relays
-				if resp.Total < 5 {
-					t.Errorf("total should be >= 5, got %d", resp.Total)
+				// Total should still reflect all matching (usable) relays.
+				if resp.Total < 4 {
+					t.Errorf("total should be >= 4, got %d", resp.Total)
 				}
 			},
 		},
@@ -529,15 +577,40 @@ func TestScoreRelay(t *testing.T) {
 			notWantReasons: []string{"free"},
 		},
 		{
-			name: "auth relay doesn't get no_auth bonus",
+			// R10/R21: auth_required is not a barrier to recommending a
+			// relay (relay.cloistr.xyz asks for sign-in and must stay
+			// ranked). It is "ranked a little lower" via a small, explicit
+			// penalty instead of simply missing the no-auth bonus, and it
+			// carries "asks_sign_in" so the website can label it.
+			name: "auth relay carries a small penalty and the asks_sign_in reason, not excluded",
 			entry: &cache.RelayEntry{
 				Health:       "online",
 				LatencyMs:    50,
 				AuthRequired: true,
 			},
 			criteria:       RecommendationInputs{},
-			wantMinScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment, // No auth bonus
-			wantMaxScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment,
+			wantMinScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment - scoreAuthRequiredPenalty,
+			wantMaxScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment - scoreAuthRequiredPenalty,
+			wantReasons:    []string{"asks_sign_in"},
+			notWantReasons: []string{"no_auth_required"},
+		},
+		{
+			// Scoring must never special-case relay.cloistr.xyz: an
+			// otherwise-identical auth-required relay scores the same no
+			// matter whose relay it is. (See
+			// TestScoreRelay_NoBoostForCloistrsOwnRelay for the direct
+			// comparison.)
+			name: "cloistr's own relay gets no special boost",
+			entry: &cache.RelayEntry{
+				URL:          "wss://relay.cloistr.xyz",
+				Health:       "online",
+				LatencyMs:    50,
+				AuthRequired: true,
+			},
+			criteria:       RecommendationInputs{},
+			wantMinScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment - scoreAuthRequiredPenalty,
+			wantMaxScore:   scoreHealthOnline + scoreLowLatency + scoreNoPayment - scoreAuthRequiredPenalty,
+			wantReasons:    []string{"asks_sign_in"},
 			notWantReasons: []string{"no_auth_required"},
 		},
 		{
@@ -597,5 +670,298 @@ func TestScoreRelay(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestScoreRelay_NoBoostForCloistrsOwnRelay locks in: "No relay gets a boost
+// for being ours: relay.cloistr.xyz is scored like every other relay."
+func TestScoreRelay_NoBoostForCloistrsOwnRelay(t *testing.T) {
+	criteria := RecommendationInputs{}
+	cloistrs := &cache.RelayEntry{URL: "wss://relay.cloistr.xyz", Health: "online", LatencyMs: 80, AuthRequired: true}
+	someoneElses := &cache.RelayEntry{URL: "wss://someone-elses-relay.example.com", Health: "online", LatencyMs: 80, AuthRequired: true}
+
+	cloistrScore, _ := scoreRelay(cloistrs, criteria)
+	otherScore, _ := scoreRelay(someoneElses, criteria)
+	if cloistrScore != otherScore {
+		t.Errorf("relay.cloistr.xyz scored %d, an identical relay elsewhere scored %d; cloistr's own relay must get no boost", cloistrScore, otherScore)
+	}
+}
+
+// TestDescriptionLimitsRelay covers the small, documented heuristic that
+// drops a relay whose NIP-11 description says it only accepts certain event
+// kinds or only serves one app.
+func TestDescriptionLimitsRelay(t *testing.T) {
+	tests := []struct {
+		name        string
+		description string
+		want        bool
+	}{
+		{"profiles.nostr1.com: accepted kinds list", "This relay is for profiles.\nCurrently accepted kinds are: 0 profiles 10002 relay list 3 ...", true},
+		{"Holy Fit Exclusive Relay: strictly for one app's kinds", "This relay is strictly for Holy Fit (Kind 1359), Wellbeing Badges (Kinds 8, 30008, ...)", true},
+		{"Fundstr Relay: for the X app", "A stable relay for the Fundstr app.", true},
+		{"SFS Broadcast Relay: write-focused broadcast relay", "SFS Broadcast Relay - write-focused managed relay", true},
+		{"write-only phrasing", "A write-only relay used to mirror events elsewhere.", true},
+		{"only accepts phrasing", "This relay only accepts kind 1 notes from verified members.", true},
+		{"exclusive phrasing", "An exclusive relay for paying members' private notes.", true},
+		{"case insensitive match", "STRICTLY FOR internal company use.", true},
+		{"ordinary general-purpose relay", "A general purpose relay for everyone.", false},
+		{"plain software-name description", "Damus strfry relay", false},
+		{"empty description", "", false},
+		{"mentions an app without the narrowing phrase", "Works great with the Fundstr app, among many others.", false},
+		// Review of !40: substrings dropped ordinary relays.
+		{"exclusively is not exclusive", "A relay exclusively Japanese-language, open to all.", false},
+		{"rebroadcast is not a broadcast relay", "Public relay; we rebroadcast notes to other relays.", false},
+		{"broadcasting is not a broadcast relay", "General relay, broadcasting to the wider network.", false},
+		{"inclusive is not exclusive", "An inclusive community relay for everyone.", false},
+		{"broadcast relay as a phrase", "A broadcast relay for one publisher.", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := descriptionLimitsRelay(tt.description); got != tt.want {
+				t.Errorf("descriptionLimitsRelay(%q) = %v, want %v", tt.description, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDropReasonForRelay covers the combined R10 drop rule: payment
+// required, limitation.restricted_writes, or a limiting description.
+// auth_required alone must never produce a drop reason.
+func TestDropReasonForRelay(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry *cache.RelayEntry
+		want  string
+	}{
+		{"payment required", &cache.RelayEntry{PaymentRequired: true}, "payment_required"},
+		{"restricted writes", &cache.RelayEntry{RestrictedWrites: true}, "restricted_writes"},
+		{"limited audience description", &cache.RelayEntry{Description: "This relay is strictly for Holy Fit (Kind 1359), Wellbeing Badges (Kinds 8, 30008, ...)"}, "limited_audience_description"},
+		{"auth required alone is not a drop reason", &cache.RelayEntry{AuthRequired: true}, ""},
+		{"ordinary usable relay", &cache.RelayEntry{Description: "A general purpose relay for everyone."}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := dropReasonForRelay(tt.entry); got != tt.want {
+				t.Errorf("dropReasonForRelay() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRecommendRelaysHandler_DropsUnusableRelays is the integration-level
+// regression test for R10/R21's Live FAIL evidence.
+func TestRecommendRelaysHandler_DropsUnusableRelays(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	bad := []*cache.RelayEntry{
+		{URL: "wss://profiles.nostr1.com", Name: "profiles.nostr1.com", Description: "This relay is for profiles.\nCurrently accepted kinds are: 0 profiles 10002 relay list 3 ...", Health: "online", LatencyMs: 40},
+		{URL: "wss://holyfit.example.com", Name: "Holy Fit Exclusive Relay", Description: "This relay is strictly for Holy Fit (Kind 1359), Wellbeing Badges (Kinds 8, 30008, ...)", Health: "online", LatencyMs: 40},
+		{URL: "wss://fundstr.example.com", Name: "Fundstr Relay", Description: "A stable relay for the Fundstr app.", Health: "online", LatencyMs: 40},
+		{URL: "wss://sfs-broadcast.example.com", Name: "SFS Broadcast Relay", Description: "SFS Broadcast Relay - write-focused managed relay", Health: "online", LatencyMs: 40},
+		{URL: "wss://paid.example.com", Name: "Paid Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40, PaymentRequired: true},
+		{URL: "wss://invite-only.example.com", Name: "Invite Only Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40, RestrictedWrites: true},
+	}
+	good := &cache.RelayEntry{URL: "wss://good.example.com", Name: "A Good Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+
+	for _, e := range bad {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+		seedHealthHistory(t, ctx, server.cache, e.URL, 100)
+	}
+	if err := server.cache.SetRelayEntry(ctx, good, time.Hour); err != nil {
+		t.Fatalf("SetRelayEntry(%s): %v", good.URL, err)
+	}
+	seedHealthHistory(t, ctx, server.cache, good.URL, 100)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil)
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, req)
+
+	resp := w.Result()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var recResp RecommendationResponse
+	if err := json.NewDecoder(resp.Body).Decode(&recResp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	seen := make(map[string]bool)
+	for _, rec := range recResp.Recommendations {
+		seen[rec.Relay.URL] = true
+	}
+	for _, e := range bad {
+		if seen[e.URL] {
+			t.Errorf("%s (%s) must never be recommended, but it was", e.Name, e.URL)
+		}
+	}
+	if !seen[good.URL] {
+		t.Errorf("%s should have been recommended, got: %v", good.URL, recResp.Recommendations)
+	}
+}
+
+// TestRecommendRelaysHandler_RequiresTwoDaysOfHistory covers R10's "fewer
+// than 2 days of checks" drop rule.
+func TestRecommendRelaysHandler_RequiresTwoDaysOfHistory(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	brandNew := &cache.RelayEntry{URL: "wss://brand-new.example.com", Name: "Brand New Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	noHistoryAtAll := &cache.RelayEntry{URL: "wss://never-checked.example.com", Name: "Never Checked Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	established := &cache.RelayEntry{URL: "wss://established.example.com", Name: "Established Relay", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+
+	for _, e := range []*cache.RelayEntry{brandNew, noHistoryAtAll, established} {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+	}
+
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		ts := now.Add(-time.Duration(i) * time.Hour)
+		if err := server.cache.RecordHealthCheck(ctx, brandNew.URL, true, ts); err != nil {
+			t.Fatalf("RecordHealthCheck: %v", err)
+		}
+	}
+	seedHealthHistory(t, ctx, server.cache, established.URL, 100)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil)
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, req)
+
+	resp := w.Result()
+	defer resp.Body.Close()
+	var recResp RecommendationResponse
+	if err := json.NewDecoder(resp.Body).Decode(&recResp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	seen := make(map[string]bool)
+	for _, rec := range recResp.Recommendations {
+		seen[rec.Relay.URL] = true
+	}
+	if seen[brandNew.URL] {
+		t.Error("a relay checked for only a few hours should be dropped for too little history")
+	}
+	if seen[noHistoryAtAll.URL] {
+		t.Error("a relay with no health-check history at all should be dropped")
+	}
+	if !seen[established.URL] {
+		t.Errorf("a relay with 3 days of history should be recommended, got: %v", recResp.Recommendations)
+	}
+}
+
+// relayCloistrXyzNIP11JSON is the real NIP-11 document served by
+// relay.cloistr.xyz, fetched 2026-12-29 via:
+//   curl -s -H 'Accept: application/nostr+json' https://relay.cloistr.xyz
+// Used verbatim so the "auth alone is not a barrier" behavior is tested
+// against production data, not a stand-in.
+const relayCloistrXyzNIP11JSON = `{"name":"Cloistr Relay","description":"Cloistr Nostr relay - built with khatru","pubkey":"ac16282f720514d926a57b5c13f02d1f4e32bd6fe3e00f713f50964571685f62","contact":"lockesmith@cloistr.xyz","supported_nips":[1,9,11,13,17,22,33,40,42,45,46,50,57,59,70,86,94],"software":"https://git.aegis-hq.xyz/coldforge/cloistr-relay","version":"6f1b70c9","limitation":{"max_message_length":512000,"created_at_lower_limit":0,"created_at_upper_limit":300,"auth_required":true,"payment_required":false,"restricted_writes":false},"icon":"","banner":""}`
+
+// TestRecommendRelaysHandler_AuthRequiredRelayStaysRanked uses
+// relay.cloistr.xyz's real NIP-11 document and checks R10/R21's core claim.
+func TestRecommendRelaysHandler_AuthRequiredRelayStaysRanked(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	var fixture struct {
+		Name          string `json:"name"`
+		Description   string `json:"description"`
+		SupportedNIPs []int  `json:"supported_nips"`
+		Limitation    struct {
+			AuthRequired     bool `json:"auth_required"`
+			PaymentRequired  bool `json:"payment_required"`
+			RestrictedWrites bool `json:"restricted_writes"`
+		} `json:"limitation"`
+	}
+	if err := json.Unmarshal([]byte(relayCloistrXyzNIP11JSON), &fixture); err != nil {
+		t.Fatalf("failed to parse relay.cloistr.xyz fixture: %v", err)
+	}
+	if !fixture.Limitation.AuthRequired || fixture.Limitation.PaymentRequired || fixture.Limitation.RestrictedWrites {
+		t.Fatalf("fixture sanity check failed: %+v", fixture.Limitation)
+	}
+
+	cloistrs := &cache.RelayEntry{
+		URL: "wss://relay.cloistr.xyz", Name: fixture.Name, Description: fixture.Description,
+		SupportedNIPs: fixture.SupportedNIPs, Health: "online", LatencyMs: 80,
+		AuthRequired: fixture.Limitation.AuthRequired, PaymentRequired: fixture.Limitation.PaymentRequired,
+		RestrictedWrites: fixture.Limitation.RestrictedWrites,
+	}
+	noAuthTwin := &cache.RelayEntry{URL: "wss://twin.example.com", Name: "Twin Relay", Health: "online", LatencyMs: 80}
+
+	for _, e := range []*cache.RelayEntry{cloistrs, noAuthTwin} {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+		seedHealthHistory(t, ctx, server.cache, e.URL, 100)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil)
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, req)
+
+	resp := w.Result()
+	defer resp.Body.Close()
+	var recResp RecommendationResponse
+	if err := json.NewDecoder(resp.Body).Decode(&recResp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	var cloistrRec, twinRec *RecommendedRelay
+	for i := range recResp.Recommendations {
+		switch recResp.Recommendations[i].Relay.URL {
+		case cloistrs.URL:
+			cloistrRec = &recResp.Recommendations[i]
+		case noAuthTwin.URL:
+			twinRec = &recResp.Recommendations[i]
+		}
+	}
+
+	if cloistrRec == nil {
+		t.Fatalf("relay.cloistr.xyz was dropped from recommendations entirely, got: %v", recResp.Recommendations)
+	}
+	if !cloistrRec.AsksSignIn {
+		t.Error("relay.cloistr.xyz should carry asks_sign_in=true")
+	}
+	if twinRec == nil {
+		t.Fatalf("the no-auth twin relay was unexpectedly dropped, got: %v", recResp.Recommendations)
+	}
+	if twinRec.AsksSignIn {
+		t.Error("the no-auth twin relay should not carry asks_sign_in")
+	}
+	if cloistrRec.Score >= twinRec.Score {
+		t.Errorf("relay.cloistr.xyz (auth) scored %d, should be a little lower than its no-auth twin's %d", cloistrRec.Score, twinRec.Score)
+	}
+}
+
+// Review of !40: a cache error reading one relay's history skipped that
+// relay, so a Redis blip gave 200 with a near-empty list. It is a 503.
+func TestRecommendRelaysHandler_HistoryReadErrorIsUnavailable(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	ctx := context.Background()
+
+	ok := &cache.RelayEntry{URL: "wss://ok.example.com", Name: "OK", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	broken := &cache.RelayEntry{URL: "wss://broken.example.com", Name: "Broken", Description: "A general purpose relay for everyone.", Health: "online", LatencyMs: 40}
+	for _, e := range []*cache.RelayEntry{ok, broken} {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+	}
+	seedHealthHistory(t, ctx, server.cache, ok.URL, 100)
+	// A plain string where the history sorted set should be: ZRANGEBYSCORE
+	// fails with WRONGTYPE, as a failing cache would.
+	if err := mr.Set("relay:health:history:"+broken.URL, "not-a-zset"); err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d; want 503 when relay history cannot be read (body %q)", w.Code, w.Body.String())
 	}
 }

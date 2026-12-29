@@ -125,6 +125,11 @@ type RelayEntry struct {
 	CountryCode     string    `json:"country_code,omitempty"`
 	PaymentRequired bool      `json:"payment_required"`
 	AuthRequired    bool      `json:"auth_required"`
+	// RestrictedWrites mirrors NIP-11 limitation.restricted_writes: writes
+	// need approval or invitation. Missing on entries cached before this
+	// field existed; absence decodes to false (open writes), same as a
+	// relay that explicitly reports restricted_writes=false.
+	RestrictedWrites bool `json:"restricted_writes,omitempty"`
 
 	// Community & segregation metadata
 	ContentPolicy    string            `json:"content_policy,omitempty"`    // anything, sfw, nsfw-allowed, nsfw-only
@@ -1257,6 +1262,10 @@ type UptimeStats struct {
 	CheckCount24h int      `json:"check_count_24h"`
 	CheckCount7d  int      `json:"check_count_7d"`
 	CheckCount30d int      `json:"check_count_30d"`
+	// OldestCheckAt is when the oldest recorded health check (within the
+	// 30-day window) happened. nil when there is no history at all. Used
+	// by /relays/recommend to require at least 2 days of checks (R10).
+	OldestCheckAt *time.Time `json:"oldest_check_at,omitempty"`
 }
 
 // GetUptimeStats returns uptime percentages for 24h, 7d, and 30d windows.
@@ -1282,6 +1291,9 @@ func (c *Client) GetUptimeStats(ctx context.Context, relayURL string) (*UptimeSt
 	if len(checks) == 0 {
 		return stats, nil
 	}
+
+	oldest := time.Unix(int64(checks[0].Score), 0)
+	stats.OldestCheckAt = &oldest
 
 	// Time boundaries
 	now := time.Now()
