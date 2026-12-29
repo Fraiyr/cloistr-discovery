@@ -43,14 +43,25 @@ closes. Website paths are in cloistr-discovery-ui; the rest are here.
 - R35 overlap: the card header reserves space for the checkbox.
 - R10/R21 recommendations: the wizard calls `/relays/recommend`, not
   `/relays`. `internal/api/recommend.go` scoring drops relays a newcomer
-  cannot use: NIP-11 `limitation.restricted_writes` or `auth_required`, a
-  description that limits the relay to listed kinds or one app, and fewer
-  than 2 days of checks. It ranks by 7-day uptime, then latency.
+  cannot use without someone else's say-so: payment required, NIP-11
+  `limitation.restricted_writes` (approval or invitation), a description
+  that limits the relay to listed event kinds or one app, and fewer than
+  2 days of checks. Sign-in alone is not a barrier. A relay with only
+  `auth_required` stays in the ranking, carries the label "asks your app to
+  sign in", and is ranked a little lower only if many apps cannot do NIP-42
+  sign-in. No relay gets a boost for being ours: relay.cloistr.xyz is
+  scored like every other relay. The order is 7-day uptime, then latency.
+  A test uses relay.cloistr.xyz's real NIP-11 document (auth_required true,
+  restricted_writes false) and expects it to stay in the ranking.
 - R22 freshness: the card shows "checked N min ago" from `last_checked`.
 - R23 plain words: chips read "Search", "Login required", "Sync",
   "Private messages", "Zaps", each with a one-line title. Short intro text
-  under the heading: what a relay is, and that latency is measured from our
-  server in Europe.
+  under the heading: what a relay is, and where latency is measured from.
+  The location wording comes from one runtime setting
+  (`CLOISTR_DISCOVERY_PROBE_LOCATION`, served in /config.js) so a
+  self-hoster can change it. Cloistr's value is "our server on the US East
+  Coast" (the cluster nodes are labelled region us-east). With the setting
+  empty, the text says only "measured from our server".
 - R24 copy: a Copy button beside the URL (clipboard API, with a visible
   "Copied").
 - R25/R26 detail view: clicking a card opens a panel. It shows uptime
