@@ -121,6 +121,7 @@ func (s *Server) RelayReviewsHandler(w http.ResponseWriter, r *http.Request) {
 	if cached != nil {
 		cacheHit = true
 		fetchedAt = cached.FetchedAt
+		incomplete = cached.Incomplete
 		reviews = make([]RelayReviewEntry, len(cached.Reviews))
 		for i, r := range cached.Reviews {
 			reviews[i] = RelayReviewEntry{
@@ -144,34 +145,39 @@ func (s *Server) RelayReviewsHandler(w http.ResponseWriter, r *http.Request) {
 		incomplete = !complete
 		fetchedAt = time.Now()
 
-		// Cache only a list every relay finished giving: GetRelayReviewSummary
-		// serves the cached entry as the relay's full record.
-		if complete && len(reviews) > 0 {
-			cacheEntry := &cache.RelayReviewsEntry{
-				RelayURL:  relayURL,
-				FetchedAt: fetchedAt,
-				Reviews:   make([]cache.RelayReview, len(reviews)),
+		// A complete list with reviews is kept for the full TTL. An incomplete
+		// or empty one is kept for a minute, still marked, so a relay that
+		// keeps refusing (or a relay nobody reviewed) does not make every
+		// request read the relays again.
+		ttl := cache.RelayReviewsTTL
+		if !complete || len(reviews) == 0 {
+			ttl = cache.RelayReviewsProvisionalTTL
+		}
+		cacheEntry := &cache.RelayReviewsEntry{
+			RelayURL:   relayURL,
+			FetchedAt:  fetchedAt,
+			Reviews:    make([]cache.RelayReview, len(reviews)),
+			Incomplete: !complete,
+		}
+		for i, r := range reviews {
+			cacheEntry.Reviews[i] = cache.RelayReview{
+				Pubkey:    r.Pubkey,
+				Rating:    r.Rating,
+				Comment:   r.Comment,
+				CreatedAt: r.CreatedAt,
 			}
-			for i, r := range reviews {
-				cacheEntry.Reviews[i] = cache.RelayReview{
-					Pubkey:    r.Pubkey,
-					Rating:    r.Rating,
-					Comment:   r.Comment,
-					CreatedAt: r.CreatedAt,
-				}
+		}
+		// Compute averages for cache
+		if len(reviews) > 0 {
+			var sum int
+			for _, r := range reviews {
+				sum += r.Rating
 			}
-			// Compute averages for cache
-			if len(reviews) > 0 {
-				var sum int
-				for _, r := range reviews {
-					sum += r.Rating
-				}
-				cacheEntry.AverageRating = float64(sum) / float64(len(reviews))
-				cacheEntry.TotalReviews = len(reviews)
-			}
-			if err := s.cache.SetRelayReviews(ctx, cacheEntry); err != nil {
-				slog.Error("failed to cache reviews", "relay", relayURL, "error", err)
-			}
+			cacheEntry.AverageRating = float64(sum) / float64(len(reviews))
+			cacheEntry.TotalReviews = len(reviews)
+		}
+		if err := s.cache.SetRelayReviewsFor(ctx, cacheEntry, ttl); err != nil {
+			slog.Error("failed to cache reviews", "relay", relayURL, "error", err)
 		}
 	}
 
@@ -341,7 +347,8 @@ func parseReviewEvent(event *nostr.Event) *RelayReviewEntry {
 // This is used to enrich relay entries with review data.
 func (s *Server) GetRelayReviewSummary(ctx context.Context, relayURL string) (avgRating float64, totalReviews int) {
 	cached, err := s.cache.GetRelayReviews(ctx, relayURL)
-	if err != nil || cached == nil {
+	if err != nil || cached == nil || cached.Incomplete {
+		// An incomplete entry is only part of the record: no summary.
 		return 0, 0
 	}
 	return cached.AverageRating, cached.TotalReviews

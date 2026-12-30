@@ -121,8 +121,9 @@ func TestRelayReviews_FailedReadIsAnError(t *testing.T) {
 }
 
 // When one relay finished and another failed, the reviews found are shown,
-// marked incomplete, and not cached as the relay's full record.
-func TestRelayReviews_SomeRelaysFailedIsIncomplete(t *testing.T) {
+// marked incomplete. They are kept for a minute, still marked, so a relay that
+// keeps refusing does not make every request ask all the relays again.
+func TestRelayReviews_SomeRelaysFailedIsIncompleteAndCachedBriefly(t *testing.T) {
 	server, mr := setupTestServer(t)
 	defer mr.Close()
 	server.cfg.SeedRelays = []string{
@@ -134,8 +135,43 @@ func TestRelayReviews_SomeRelaysFailedIsIncomplete(t *testing.T) {
 	if code != http.StatusOK || resp.TotalReviews != 1 || !resp.Incomplete {
 		t.Fatalf("status %d, %d reviews, incomplete %v; want 200, 1 review, incomplete", code, resp.TotalReviews, resp.Incomplete)
 	}
-	if cached, _ := server.cache.GetRelayReviews(context.Background(), reviewedRelay); cached != nil {
-		t.Errorf("an incomplete list was cached with %d reviews", cached.TotalReviews)
+	if ttl := mr.TTL("relay:reviews:" + reviewedRelay); ttl <= 0 || ttl > time.Minute {
+		t.Errorf("incomplete list cached for %v; want at most a minute", ttl)
+	}
+
+	code, resp, _ = getReviews(t, server)
+	if code != http.StatusOK || !resp.CacheHit || !resp.Incomplete || resp.TotalReviews != 1 {
+		t.Fatalf("second request: status %d, cache hit %v, incomplete %v, %d reviews; want the cached incomplete list", code, resp.CacheHit, resp.Incomplete, resp.TotalReviews)
+	}
+
+	// The relay list's review summary must not present part as the whole.
+	if avg, n := server.GetRelayReviewSummary(context.Background(), reviewedRelay); n != 0 || avg != 0 {
+		t.Errorf("summary from an incomplete list: avg %v, %d reviews; want none", avg, n)
+	}
+}
+
+// Every relay finished with none: a real "none", kept for a minute so the
+// many relays nobody reviewed do not cost a relay read on every request.
+func TestRelayReviews_NoneFoundIsCachedBriefly(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	server.cfg.SeedRelays = []string{reviewRelay(t, "eose")}
+
+	getReviews(t, server)
+	if ttl := mr.TTL("relay:reviews:" + reviewedRelay); ttl <= 0 || ttl > time.Minute {
+		t.Errorf("empty answer cached for %v; want at most a minute", ttl)
+	}
+}
+
+// A complete list with reviews is kept for the full time.
+func TestRelayReviews_CompleteListIsCachedFully(t *testing.T) {
+	server, mr := setupTestServer(t)
+	defer mr.Close()
+	server.cfg.SeedRelays = []string{reviewRelay(t, "eose", signedReview(t, 4))}
+
+	getReviews(t, server)
+	if ttl := mr.TTL("relay:reviews:" + reviewedRelay); ttl <= time.Minute {
+		t.Errorf("complete list cached for %v; want the full reviews TTL", ttl)
 	}
 }
 

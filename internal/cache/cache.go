@@ -61,6 +61,10 @@ const (
 
 	// RelayReviewsTTL is the TTL for cached relay reviews.
 	RelayReviewsTTL = 30 * time.Minute
+
+	// RelayReviewsProvisionalTTL is the TTL for a reviews answer that may be
+	// short: incomplete (some relays did not finish) or empty.
+	RelayReviewsProvisionalTTL = time.Minute
 )
 
 // Client wraps the Redis client for discovery caching.
@@ -1135,10 +1139,19 @@ type RelayReviewsEntry struct {
 	AverageRating float64       `json:"average_rating"`
 	TotalReviews  int           `json:"total_reviews"`
 	FetchedAt     time.Time     `json:"fetched_at"`
+	// Incomplete means some relays did not finish answering: the entry is
+	// only part of the record, kept briefly so each request does not ask the
+	// relays again.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
-// SetRelayReviews caches reviews for a relay.
+// SetRelayReviews caches reviews for a relay for RelayReviewsTTL.
 func (c *Client) SetRelayReviews(ctx context.Context, entry *RelayReviewsEntry) error {
+	return c.SetRelayReviewsFor(ctx, entry, RelayReviewsTTL)
+}
+
+// SetRelayReviewsFor caches reviews for a relay for ttl.
+func (c *Client) SetRelayReviewsFor(ctx context.Context, entry *RelayReviewsEntry, ttl time.Duration) error {
 	metrics.CacheOperationsTotal.WithLabelValues("set_relay_reviews").Inc()
 
 	data, err := json.Marshal(entry)
@@ -1148,7 +1161,7 @@ func (c *Client) SetRelayReviews(ctx context.Context, entry *RelayReviewsEntry) 
 	}
 
 	key := "relay:reviews:" + entry.RelayURL
-	if err := c.rdb.Set(ctx, key, data, RelayReviewsTTL).Err(); err != nil {
+	if err := c.rdb.Set(ctx, key, data, ttl).Err(); err != nil {
 		metrics.CacheErrorsTotal.WithLabelValues("set_relay_reviews").Inc()
 		return fmt.Errorf("failed to set relay reviews entry: %w", err)
 	}
