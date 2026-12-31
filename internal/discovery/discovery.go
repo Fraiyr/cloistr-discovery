@@ -203,7 +203,9 @@ func (c *Coordinator) SubmitRelay(ctx context.Context, url string) error {
 
 // normalizeRelayURL normalizes a relay URL.
 func normalizeRelayURL(url string) string {
-	if url == "" {
+	// No relay address holds a space, encoded or not: one that does is
+	// several addresses run together (seen live, 25 joined by %20).
+	if url == "" || strings.ContainsAny(url, " \t\r\n") || strings.Contains(strings.ToLower(url), "%20") {
 		return ""
 	}
 

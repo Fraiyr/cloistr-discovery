@@ -341,6 +341,19 @@ func TestNormalizeRelayURL(t *testing.T) {
 			input:    "wss://relay.example.com:443/",
 			expected: "wss://relay.example.com:443",
 		},
+		// Live 2026-12-30: one stored "relay" was 25 addresses joined by %20,
+		// checked (and failed on DNS) every cycle. No relay address holds a
+		// space, encoded or not.
+		{
+			name:     "several addresses joined by %20",
+			input:    "wss://nostr.bureau-wehrmann.eu/%20wss:/nostr.cizmar.net/%20wss:/nostr.wine",
+			expected: "",
+		},
+		{
+			name:     "several addresses joined by a space",
+			input:    "wss://relay.one.example wss://relay.two.example",
+			expected: "",
+		},
 	}
 
 	for _, tt := range tests {
