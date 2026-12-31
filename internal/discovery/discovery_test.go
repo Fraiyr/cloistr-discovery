@@ -926,3 +926,23 @@ func TestCoordinator_SubAddressAlsoQueuesPlainAddress(t *testing.T) {
 		t.Fatalf("queued %v; want %v (the plain address once)", got, want)
 	}
 }
+
+// A refused (made-up) address is not taken in again when another generated
+// list names it.
+func TestCoordinator_RefusedAddressIsNotQueued(t *testing.T) {
+	ctx := context.Background()
+	coordinator, mr, cacheClient, output := setupTestCoordinator(t, nil)
+	defer mr.Close()
+	defer cacheClient.Close()
+	if err := cacheClient.RefuseRelay(ctx, "wss://relay.example.com/yonder"); err != nil {
+		t.Fatal(err)
+	}
+	coordinator.handleDiscoveredRelay(ctx, DiscoveredRelay{URL: "wss://relay.example.com/yonder", Source: "nip65"})
+	var got []string
+	for len(output) > 0 {
+		got = append(got, <-output)
+	}
+	if len(got) != 0 {
+		t.Fatalf("queued %v; want nothing for a refused address", got)
+	}
+}

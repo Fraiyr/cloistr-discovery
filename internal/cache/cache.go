@@ -1354,3 +1354,58 @@ func (c *Client) GetUptimeStats(ctx context.Context, relayURL string) (*UptimeSt
 
 	return stats, nil
 }
+
+// RefuseRelay takes a made-up address out for good: out of the directory and
+// its indexes, out of the crawler's seen set (so restarts do not check it
+// again), and into relays:refused, which the crawler consults before taking
+// an address in.
+func (c *Client) RefuseRelay(ctx context.Context, url string) error {
+	key := "relay:" + url
+	prev, err := readRelayEntry(c.rdb.Get(ctx, key))
+	if err != nil {
+		return fmt.Errorf("failed to read relay entry: %w", err)
+	}
+	_, err = c.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.SAdd(ctx, "relays:refused", url)
+		p.SRem(ctx, "discovery:seen", url)
+		p.Del(ctx, key, "relay:health:"+url)
+		for _, k := range relayIndexKeys(prev) {
+			p.SRem(ctx, k, url)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to refuse relay: %w", err)
+	}
+	return nil
+}
+
+// IsRefused reports whether an address was refused as made up.
+func (c *Client) IsRefused(ctx context.Context, url string) (bool, error) {
+	return c.rdb.SIsMember(ctx, "relays:refused", url).Result()
+}
+
+// PlainAddress returns the address with no path, and no port when it is the
+// scheme's default ("wss://h:443/x" -> "wss://h"), or "" when the address
+// has no path or does not parse.
+func PlainAddress(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || strings.Trim(u.Path, "/") == "" {
+		return ""
+	}
+	return plainOf(u)
+}
+
+// PlainAddressOfURL is PlainAddress for an address that may have no path.
+func PlainAddressOfURL(u *url.URL) string { return plainOf(u) }
+
+func plainOf(u *url.URL) string {
+	scheme, host, port := strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), u.Port()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]" // IPv6: Hostname drops the brackets
+	}
+	if port == "" || (scheme == "wss" && port == "443") || (scheme == "ws" && port == "80") {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
+}

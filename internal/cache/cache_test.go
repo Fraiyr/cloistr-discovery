@@ -1885,3 +1885,19 @@ func TestRelayEntryOutlivesACheckRound(t *testing.T) {
 		t.Errorf("RelayIndexTTL %v; want it equal to RelayEntryTTL %v", RelayIndexTTL, RelayEntryTTL)
 	}
 }
+
+func TestPlainAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"wss://Relay.Example.com:443/yonder": "wss://relay.example.com",
+		"wss://relay.example.com:7777/x":     "wss://relay.example.com:7777",
+		"ws://relay.example.com:80/x":        "ws://relay.example.com",
+		"wss://[2001:db8::1]/x":              "wss://[2001:db8::1]",
+		"wss://[2001:db8::1]:8443/x":         "wss://[2001:db8::1]:8443",
+		"wss://relay.example.com":            "",
+		"wss://relay.example.com/":           "",
+	} {
+		if got := PlainAddress(in); got != want {
+			t.Errorf("PlainAddress(%q) = %q; want %q", in, got, want)
+		}
+	}
+}

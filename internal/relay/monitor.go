@@ -263,6 +263,10 @@ func (m *Monitor) handleDiscoveredRelay(ctx context.Context, url string) {
 			}
 		}
 
+		if m.refuseIfMadeUp(ctx, entry) {
+			return
+		}
+
 		// Record health check and calculate uptime
 		m.recordHealthCheckAndCalculateUptime(ctx, entry)
 
@@ -441,6 +445,10 @@ func (m *Monitor) checkAllRelays(ctx context.Context) {
 			m.recordHealthCheckAndCalculateUptime(ctx, entry)
 			m.touchLastCheck()
 
+			if m.refuseIfMadeUp(ctx, entry) {
+				return
+			}
+
 			// Collect stats under lock
 			mu.Lock()
 			m.collectEntryStats(stats, entry)
@@ -478,6 +486,10 @@ func (m *Monitor) checkAllRelays(ctx context.Context) {
 				// Record health check and calculate uptime
 				m.recordHealthCheckAndCalculateUptime(ctx, entry)
 				m.touchLastCheck()
+
+				if m.refuseIfMadeUp(ctx, entry) {
+					return
+				}
 
 				// Collect stats under lock
 				mu.Lock()
@@ -826,4 +838,37 @@ func wsToHTTP(url string) string {
 		return "http://" + strings.TrimPrefix(url, "ws://")
 	}
 	return url
+}
+
+// refuseIfMadeUp refuses a path address that is the host's plain relay under
+// a made-up name: it answered, and its NIP-11 (name, description, pubkey,
+// software) is the plain address's. Live 2026-12-31 generated relay lists
+// named such paths (wss://relay.cloistr.xyz/yonder); servers that answer on
+// any path passed the health check, and we listed and republished them.
+// The plain address is queued whenever a path address is discovered; until
+// it has been checked, nothing is refused.
+func (m *Monitor) refuseIfMadeUp(ctx context.Context, entry *cache.RelayEntry) bool {
+	if entry == nil || entry.Health == "offline" || (entry.Name == "" && entry.Description == "") {
+		return false
+	}
+	plainURL := cache.PlainAddress(entry.URL)
+	if plainURL == "" {
+		return false
+	}
+	plain, err := m.cache.GetRelayEntry(ctx, plainURL)
+	if err != nil || plain == nil {
+		return false
+	}
+	same := func(a, b string) bool { return strings.TrimSpace(a) == strings.TrimSpace(b) }
+	if !same(entry.Name, plain.Name) || !same(entry.Description, plain.Description) ||
+		entry.Pubkey != plain.Pubkey || entry.Software != plain.Software {
+		return false
+	}
+	if err := m.cache.RefuseRelay(ctx, entry.URL); err != nil {
+		slog.Error("failed to refuse made-up relay address", "url", entry.URL, "error", err)
+		return false
+	}
+	m.RemoveRelay(entry.URL)
+	slog.Info("refused made-up relay address", "url", entry.URL, "plain", plainURL)
+	return true
 }
