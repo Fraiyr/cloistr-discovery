@@ -56,7 +56,9 @@ func identityOf(e *nostr.Event) (identity, bool) {
 		return identity{}, false
 	}
 	id := identity{strings.TrimSpace(c.Name), strings.TrimSpace(c.Description), c.Pubkey, c.Software}
-	return id, id != identity{}
+	// The monitor's rule (refuseIfMadeUp): with neither a name nor a
+	// description there is too little to call two addresses the same relay.
+	return id, id.name != "" || id.desc != ""
 }
 
 func dTag(e *nostr.Event) string {

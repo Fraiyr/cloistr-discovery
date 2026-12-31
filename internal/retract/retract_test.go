@@ -28,6 +28,11 @@ func TestPlan(t *testing.T) {
 		rec("wss://relay.cloistr.xyz", "Cloistr", "Ours."),
 		rec("wss://relay.cloistr.xyz/anchor", "Cloistr", "Ours."),                                           // made up, ours: first
 		{Kind: 30166, PubKey: svc, Tags: nostr.Tags{{"d", "wss://relay.example.com/blank"}}, Content: "{}"}, // no NIP-11: stays
+		// Says little: no name, no description, only the same software as
+		// its plain address. The monitor does not refuse these, so neither
+		// does the plan (cloistr-pr on c52d34a).
+		{Kind: 30166, PubKey: svc, Tags: nostr.Tags{{"d", "wss://quiet.example"}}, Content: `{"software":"strfry"}`},
+		{Kind: 30166, PubKey: svc, Tags: nostr.Tags{{"d", "wss://quiet.example/feed"}}, Content: `{"software":"strfry"}`},
 	}
 	p := Plan(records)
 	got := strings.Join(p.Retract, " ")
@@ -35,8 +40,8 @@ func TestPlan(t *testing.T) {
 	if got != want {
 		t.Fatalf("retract %q; want %q", got, want)
 	}
-	if p.Differ != 1 || p.NoPlain != 1 || p.NoNIP11 != 1 || p.Total != len(records) {
-		t.Errorf("plan %+v; want differ 1, no plain 1, no NIP-11 1, total %d", p, len(records))
+	if p.Differ != 1 || p.NoPlain != 1 || p.NoNIP11 != 2 || p.Total != len(records) {
+		t.Errorf("plan %+v; want differ 1, no plain 1, no NIP-11 2 (blank, and software only), total %d", p, len(records))
 	}
 }
 
