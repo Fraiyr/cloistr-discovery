@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -396,7 +397,7 @@ func (s *Server) RecommendRelaysHandler(w http.ResponseWriter, r *http.Request) 
 	// One slot per host (live 2026-12-29: path aliases of one server, and the
 	// same host with :443, took several of the top slots). Only the
 	// recommendations are thinned; /relays still lists every address.
-	recommendations = bestPerHost(recommendations)
+	recommendations = s.bestPerHost(ctx, recommendations)
 
 	// Apply limit
 	total := len(recommendations)
@@ -487,22 +488,92 @@ func scoreRelay(entry *cache.RelayEntry, criteria RecommendationInputs) (int, []
 	return score, reasons
 }
 
-// bestPerHost keeps the first (best-ranked) recommendation for each host,
-// in order. The host ignores the path and the port, so wss://a.example,
-// wss://a.example/alias and wss://a.example:443/x count as one server.
-func bestPerHost(recs []RecommendedRelay) []RecommendedRelay {
-	seen := make(map[string]bool, len(recs))
-	out := recs[:0]
+// bestPerHost keeps one recommendation per host (path and port ignored),
+// and prefers the plain address: a person puts the recommended address into
+// their relay list, and many servers answer on any path, so a crawled
+// "wss://host/yonder" is usually made up. Live 2026-12-31 the top places were
+// such paths, wss://relay.cloistr.xyz/yonder first.
+//
+//   - The plain address (no path) wins whenever it is a candidate.
+//   - Otherwise a sub-address is kept only if it says something different
+//     about itself (NIP-11 name, description, pubkey, software) from every
+//     other address the directory holds for that host, including a plain
+//     one that is down. One with nothing to compare it to is not kept.
+//
+// recs is in rank order; the result keeps that order.
+func (s *Server) bestPerHost(ctx context.Context, recs []RecommendedRelay) []RecommendedRelay {
+	type group struct {
+		first int // rank of the host's best candidate
+		plain *RecommendedRelay
+		subs  []RecommendedRelay
+		key   string // scheme://host[:port] of the plain address
+	}
+	groups := map[string]*group{}
+	var order []string
 	for _, r := range recs {
+		u, err := url.Parse(r.Relay.URL)
 		host := strings.ToLower(r.Relay.URL)
-		if u, err := url.Parse(r.Relay.URL); err == nil && u.Hostname() != "" {
+		if err == nil && u.Hostname() != "" {
 			host = strings.ToLower(u.Hostname())
 		}
-		if seen[host] {
+		g := groups[host]
+		if g == nil {
+			g = &group{first: len(order)}
+			if err == nil {
+				g.key = u.Scheme + "://" + u.Host
+			}
+			groups[host] = g
+			order = append(order, host)
+		}
+		if err == nil && (u.Path == "" || u.Path == "/") && u.RawQuery == "" {
+			if g.plain == nil {
+				rr := r
+				g.plain = &rr
+			}
 			continue
 		}
-		seen[host] = true
-		out = append(out, r)
+		g.subs = append(g.subs, r)
+	}
+
+	identity := func(name, desc, pubkey, software string) string {
+		return strings.Join([]string{strings.TrimSpace(name), strings.TrimSpace(desc), pubkey, software}, "\x00")
+	}
+	out := recs[:0:0]
+	for _, host := range order {
+		g := groups[host]
+		if g.plain != nil {
+			out = append(out, *g.plain)
+			continue
+		}
+		// What the directory says about the host's other addresses.
+		var others []string
+		if g.key != "" {
+			if plain, err := s.cache.GetRelayEntry(ctx, g.key); err == nil && plain != nil {
+				others = append(others, identity(plain.Name, plain.Description, plain.Pubkey, plain.Software))
+			}
+		}
+		ids := make([]string, len(g.subs))
+		for i, r := range g.subs {
+			ids[i] = identity(r.Relay.Name, r.Relay.Description, r.Relay.Pubkey, r.Relay.Software)
+		}
+		for i, r := range g.subs {
+			compared, same := 0, false
+			for j, id := range ids {
+				if j == i {
+					continue
+				}
+				compared++
+				same = same || id == ids[i]
+			}
+			for _, id := range others {
+				compared++
+				same = same || id == ids[i]
+			}
+			if compared > 0 && !same {
+				out = append(out, r) // best-ranked distinct sub-address
+				break
+			}
+		}
 	}
 	return out
 }

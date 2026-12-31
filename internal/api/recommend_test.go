@@ -442,8 +442,8 @@ func TestRecommendRelaysHandler_InputValidation(t *testing.T) {
 	server.cache.SetRelayEntry(ctx, testRelay, time.Hour)
 
 	tests := []struct {
-		name        string
-		queryParams string
+		name          string
+		queryParams   string
 		checkCriteria func(t *testing.T, criteria RecommendationInputs)
 	}{
 		{
@@ -861,7 +861,9 @@ func TestRecommendRelaysHandler_RequiresTwoDaysOfHistory(t *testing.T) {
 
 // relayCloistrXyzNIP11JSON is the real NIP-11 document served by
 // relay.cloistr.xyz, fetched 2026-12-29 via:
-//   curl -s -H 'Accept: application/nostr+json' https://relay.cloistr.xyz
+//
+//	curl -s -H 'Accept: application/nostr+json' https://relay.cloistr.xyz
+//
 // Used verbatim so the "auth alone is not a barrier" behavior is tested
 // against production data, not a stand-in.
 const relayCloistrXyzNIP11JSON = `{"name":"Cloistr Relay","description":"Cloistr Nostr relay - built with khatru","pubkey":"ac16282f720514d926a57b5c13f02d1f4e32bd6fe3e00f713f50964571685f62","contact":"lockesmith@cloistr.xyz","supported_nips":[1,9,11,13,17,22,33,40,42,45,46,50,57,59,70,86,94],"software":"https://git.aegis-hq.xyz/coldforge/cloistr-relay","version":"6f1b70c9","limitation":{"max_message_length":512000,"created_at_lower_limit":0,"created_at_upper_limit":300,"auth_required":true,"payment_required":false,"restricted_writes":false},"icon":"","banner":""}`
@@ -1002,9 +1004,11 @@ func TestRecommendRelaysHandler_OneSlotPerHost(t *testing.T) {
 	for _, r := range resp.Recommendations {
 		got = append(got, r.Relay.URL)
 	}
-	want := []string{"wss://same.example.com/alias-one", "wss://other.example.com"}
+	// The plain address wins over its faster path aliases: a person would put
+	// the recommended address into their relay list.
+	want := []string{"wss://same.example.com", "wss://other.example.com"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("recommendations %v; want one per host, the fastest first: %v", got, want)
+		t.Fatalf("recommendations %v; want one per host, the plain address: %v", got, want)
 	}
 	if resp.Total != 2 {
 		t.Errorf("total %d; want 2 (hosts, not URLs)", resp.Total)
@@ -1022,4 +1026,82 @@ func TestRecommendRelaysHandler_OneSlotPerHost(t *testing.T) {
 	if len(list.Relays) != len(entries) {
 		t.Errorf("/relays listed %d addresses; want all %d", len(list.Relays), len(entries))
 	}
+}
+
+// recommendURLs stores the entries (online ones with a full week of uptime)
+// and returns the recommended addresses in order.
+func recommendURLs(t *testing.T, entries []*cache.RelayEntry) []string {
+	t.Helper()
+	server, mr := setupTestServer(t)
+	t.Cleanup(mr.Close)
+	ctx := context.Background()
+	for _, e := range entries {
+		if err := server.cache.SetRelayEntry(ctx, e, time.Hour); err != nil {
+			t.Fatalf("SetRelayEntry(%s): %v", e.URL, err)
+		}
+		if e.Health == "online" {
+			seedHealthHistory(t, ctx, server.cache, e.URL, 100)
+		}
+	}
+	w := httptest.NewRecorder()
+	server.RecommendRelaysHandler(w, httptest.NewRequest(http.MethodGet, "/api/v1/relays/recommend?limit=50", nil))
+	var resp RecommendationResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	var got []string
+	for _, r := range resp.Recommendations {
+		got = append(got, r.Relay.URL)
+	}
+	return got
+}
+
+// Live 2026-12-31: first place was wss://relay.cloistr.xyz/yonder, then
+// relay.lanacoin-eternity.com/zenith, relay.samt.st/raven-mike: made-up
+// paths on servers that answer on any path, the plain address not listed.
+func TestRecommendRelays_MadeUpSubAddresses(t *testing.T) {
+	const desc = "A general purpose relay for everyone."
+	online := func(u, name, d string, ms int) *cache.RelayEntry {
+		return &cache.RelayEntry{URL: u, Name: name, Description: d, Health: "online", LatencyMs: ms}
+	}
+
+	t.Run("a host answering the same on every path, plain not listed: none", func(t *testing.T) {
+		got := recommendURLs(t, []*cache.RelayEntry{
+			online("wss://anypath.example/yonder", "Any", desc, 5),
+			online("wss://anypath.example/zenith", "Any", desc, 6),
+			online("wss://plain.example", "Plain", desc, 30),
+		})
+		if len(got) != 1 || got[0] != "wss://plain.example" {
+			t.Fatalf("recommendations %v; want only wss://plain.example", got)
+		}
+	})
+
+	t.Run("a lone sub-address with nothing to compare it to: none", func(t *testing.T) {
+		got := recommendURLs(t, []*cache.RelayEntry{
+			online("wss://lone.example/raven-mike", "Lone", desc, 5),
+		})
+		if len(got) != 0 {
+			t.Fatalf("recommendations %v; want none", got)
+		}
+	})
+
+	t.Run("plain address down: a sub-address that says something different is kept", func(t *testing.T) {
+		got := recommendURLs(t, []*cache.RelayEntry{
+			{URL: "wss://multi.example", Name: "Multi", Description: desc, Health: "offline"},
+			online("wss://multi.example/paid", "Multi paid", "The paid inbox of Multi.", 10),
+		})
+		if len(got) != 1 || got[0] != "wss://multi.example/paid" {
+			t.Fatalf("recommendations %v; want wss://multi.example/paid", got)
+		}
+	})
+
+	t.Run("plain address down: a sub-address saying the same as it is not", func(t *testing.T) {
+		got := recommendURLs(t, []*cache.RelayEntry{
+			{URL: "wss://echo.example", Name: "Echo", Description: desc, Health: "offline"},
+			online("wss://echo.example/quebec-prism-lantern", "Echo", desc, 10),
+		})
+		if len(got) != 0 {
+			t.Fatalf("recommendations %v; want none", got)
+		}
+	})
 }
