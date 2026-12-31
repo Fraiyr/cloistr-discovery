@@ -488,6 +488,16 @@ func scoreRelay(entry *cache.RelayEntry, criteria RecommendationInputs) (int, []
 	return score, reasons
 }
 
+// plainAddress is the host's address with no path, and no port when it is
+// the scheme's default: "wss://h:443/x" -> "wss://h", as the crawler stores it.
+func plainAddress(u *url.URL) string {
+	scheme, host, port := strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || (scheme == "wss" && port == "443") || (scheme == "ws" && port == "80") {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
+}
+
 // bestPerHost keeps one recommendation per host (path and port ignored),
 // and prefers the plain address: a person puts the recommended address into
 // their relay list, and many servers answer on any path, so a crawled
@@ -520,7 +530,7 @@ func (s *Server) bestPerHost(ctx context.Context, recs []RecommendedRelay) []Rec
 		if g == nil {
 			g = &group{first: len(order)}
 			if err == nil {
-				g.key = u.Scheme + "://" + u.Host
+				g.key = plainAddress(u)
 			}
 			groups[host] = g
 			order = append(order, host)

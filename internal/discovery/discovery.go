@@ -4,6 +4,7 @@ package discovery
 import (
 	"context"
 	"log/slog"
+	neturl "net/url"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +191,27 @@ func (c *Coordinator) handleDiscoveredRelay(ctx context.Context, discovered Disc
 	default:
 		slog.Warn("relay monitor channel full, dropping relay", "url", url)
 	}
+
+	// A sub-address ("wss://host/yonder") is often made up: many servers
+	// answer on any path. Check the host's plain address too, so the
+	// directory can prefer it (seen once per host, like any address).
+	if plain := plainAddressOf(url); plain != "" && plain != url {
+		c.handleDiscoveredRelay(ctx, DiscoveredRelay{URL: plain, Source: discovered.Source})
+	}
+}
+
+// plainAddressOf returns the address with no path, and no port when it is
+// the scheme's default, or "" when the address has no path or does not parse.
+func plainAddressOf(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Hostname() == "" || strings.Trim(u.Path, "/") == "" {
+		return ""
+	}
+	scheme, host, port := strings.ToLower(u.Scheme), strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || (scheme == "wss" && port == "443") || (scheme == "ws" && port == "80") {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
 }
 
 // SubmitRelay manually submits a relay for discovery.

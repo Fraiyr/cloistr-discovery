@@ -1105,3 +1105,16 @@ func TestRecommendRelays_MadeUpSubAddresses(t *testing.T) {
 		}
 	})
 }
+
+// The plain address that is down is found without the default port the
+// sub-address carried ("wss://h:443/x" -> "wss://h"), so a sub-address that
+// says something different from it is kept.
+func TestRecommendRelays_PlainLookupIgnoresDefaultPort(t *testing.T) {
+	got := recommendURLs(t, []*cache.RelayEntry{
+		{URL: "wss://multi.example", Name: "Multi", Description: "The main relay.", Health: "offline"},
+		{URL: "wss://multi.example:443/paid", Name: "Multi paid", Description: "The paid inbox.", Health: "online", LatencyMs: 10},
+	})
+	if len(got) != 1 || got[0] != "wss://multi.example:443/paid" {
+		t.Fatalf("recommendations %v; want the distinct sub-address", got)
+	}
+}

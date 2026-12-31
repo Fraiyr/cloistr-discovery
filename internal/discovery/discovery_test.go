@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"strings"
 	"context"
 	"testing"
 	"time"
@@ -901,4 +902,27 @@ func TestCoordinator_ConcurrentSubmit(t *testing.T) {
 	}
 
 	// Should not panic and should have populated the discoveries channel
+}
+
+// Live 2026-12-31: 21 of 38 hosts in the first 50 recommendations stood in
+// the directory only under a made-up path, the plain address not listed.
+// Whenever a sub-address is seen, the host's plain address is checked too,
+// once per host.
+func TestCoordinator_SubAddressAlsoQueuesPlainAddress(t *testing.T) {
+	ctx := context.Background()
+	coordinator, mr, cacheClient, output := setupTestCoordinator(t, nil)
+	defer mr.Close()
+	defer cacheClient.Close()
+
+	coordinator.handleDiscoveredRelay(ctx, DiscoveredRelay{URL: "wss://Relay.Example.com:443/yonder", Source: "nip65"})
+	coordinator.handleDiscoveredRelay(ctx, DiscoveredRelay{URL: "wss://relay.example.com/zenith", Source: "nip65"})
+
+	var got []string
+	for len(output) > 0 {
+		got = append(got, <-output)
+	}
+	want := []string{"wss://Relay.Example.com:443/yonder", "wss://relay.example.com", "wss://relay.example.com/zenith"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("queued %v; want %v (the plain address once)", got, want)
+	}
 }

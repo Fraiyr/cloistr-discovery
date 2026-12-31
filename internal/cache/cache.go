@@ -26,8 +26,11 @@ var ErrPathVariantCapReached = errors.New("path variant cap reached for host")
 
 // TTL constants for cache entries.
 const (
-	// RelayEntryTTL is the TTL for relay directory entries.
-	RelayEntryTTL = time.Hour
+	// RelayEntryTTL is the TTL for relay directory entries. It must outlive
+	// a whole round of health checks: live 2026-12-31 a round took about
+	// 2h12m (43,266 addresses) while entries lived 1h, so every relay was
+	// missing from the directory for over half of each round.
+	RelayEntryTTL = 6 * time.Hour
 
 	// RelayHealthTTL is the TTL for relay health status.
 	// This should be shorter than RelayEntryTTL since health changes more frequently.
@@ -35,7 +38,7 @@ const (
 
 	// RelayIndexTTL is the TTL for relay index entries (by NIP, location, etc.).
 	// Matches RelayEntryTTL to ensure indexes stay in sync with entries.
-	RelayIndexTTL = time.Hour
+	RelayIndexTTL = RelayEntryTTL
 
 	// UserNIP65TTL is the TTL for stored user NIP-65 relay lists. A crawl
 	// only sees recently published lists, so the same list may not come round

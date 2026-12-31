@@ -1871,3 +1871,17 @@ func TestGetUptimeStats_OldestCheckAt(t *testing.T) {
 		}
 	})
 }
+
+// Live 2026-12-31 one round of health checks took about 2h12m (43,266
+// addresses), but an entry lived 1h: every relay, ours included, was missing
+// from the directory for over half of each round. An entry and its indexes
+// must outlive a round with room to spare.
+func TestRelayEntryOutlivesACheckRound(t *testing.T) {
+	const measuredRound = 2*time.Hour + 12*time.Minute
+	if RelayEntryTTL < 2*measuredRound {
+		t.Errorf("RelayEntryTTL %v; want at least twice a measured round (%v)", RelayEntryTTL, 2*measuredRound)
+	}
+	if RelayIndexTTL != RelayEntryTTL {
+		t.Errorf("RelayIndexTTL %v; want it equal to RelayEntryTTL %v", RelayIndexTTL, RelayEntryTTL)
+	}
+}
