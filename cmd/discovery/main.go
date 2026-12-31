@@ -28,6 +28,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "retract-made-up" {
+		if err := runRetract(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "retract-made-up:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
