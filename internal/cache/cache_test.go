@@ -1901,3 +1901,28 @@ func TestPlainAddress(t *testing.T) {
 		}
 	}
 }
+
+// A refusal runs out after two weeks, so a real relay on a path that later
+// describes itself is looked at anew.
+func TestRefusalRunsOut(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c, err := New("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := c.RefuseRelay(ctx, "wss://h.example/feed"); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := c.IsRefused(ctx, "wss://h.example/feed"); !r {
+		t.Fatal("not refused right after RefuseRelay")
+	}
+	mr.FastForward(RefusedRelayTTL - time.Hour)
+	if r, _ := c.IsRefused(ctx, "wss://h.example/feed"); !r {
+		t.Fatal("refusal ran out before two weeks")
+	}
+	mr.FastForward(2 * time.Hour)
+	if r, _ := c.IsRefused(ctx, "wss://h.example/feed"); r {
+		t.Fatal("still refused after two weeks")
+	}
+}

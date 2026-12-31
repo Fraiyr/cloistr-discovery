@@ -1355,10 +1355,16 @@ func (c *Client) GetUptimeStats(ctx context.Context, relayURL string) (*UptimeSt
 	return stats, nil
 }
 
-// RefuseRelay takes a made-up address out for good: out of the directory and
-// its indexes, out of the crawler's seen set (so restarts do not check it
-// again), and into relays:refused, which the crawler consults before taking
-// an address in.
+// RefusedRelayTTL is how long a refusal holds. A real relay on a path that
+// says the same as its host today (one server, several feeds) may describe
+// itself later; after two weeks the address is looked at anew when a list
+// names it again.
+const RefusedRelayTTL = 14 * 24 * time.Hour
+
+// RefuseRelay takes a made-up address out: out of the directory and its
+// indexes, out of the crawler's seen set (so restarts do not check it
+// again), and marked refused (relay:refused:{url}) for RefusedRelayTTL; the
+// crawler consults that before taking an address in.
 func (c *Client) RefuseRelay(ctx context.Context, url string) error {
 	key := "relay:" + url
 	prev, err := readRelayEntry(c.rdb.Get(ctx, key))
@@ -1366,7 +1372,7 @@ func (c *Client) RefuseRelay(ctx context.Context, url string) error {
 		return fmt.Errorf("failed to read relay entry: %w", err)
 	}
 	_, err = c.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
-		p.SAdd(ctx, "relays:refused", url)
+		p.Set(ctx, "relay:refused:"+url, "same NIP-11 as the plain address", RefusedRelayTTL)
 		p.SRem(ctx, "discovery:seen", url)
 		p.Del(ctx, key, "relay:health:"+url)
 		for _, k := range relayIndexKeys(prev) {
@@ -1382,7 +1388,8 @@ func (c *Client) RefuseRelay(ctx context.Context, url string) error {
 
 // IsRefused reports whether an address was refused as made up.
 func (c *Client) IsRefused(ctx context.Context, url string) (bool, error) {
-	return c.rdb.SIsMember(ctx, "relays:refused", url).Result()
+	n, err := c.rdb.Exists(ctx, "relay:refused:"+url).Result()
+	return n == 1, err
 }
 
 // PlainAddress returns the address with no path, and no port when it is the
