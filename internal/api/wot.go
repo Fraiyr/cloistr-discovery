@@ -145,6 +145,8 @@ func (s *Server) computeWoTScores(ctx context.Context, pubkey string) (*WoTScore
 				return
 			}
 
+			relays = s.countedRelays(fetchCtx, relays)
+
 			// Count relay usage
 			mu.Lock()
 			fetched++
@@ -375,4 +377,26 @@ func (s *Server) getFollowRelays(ctx context.Context, pubkey string) ([]string, 
 		}
 	}
 	return relays, nil
+}
+
+// countedRelays is the part of a follow's relay list that counts in the
+// web-of-trust score. Live 2026-12-31 generated lists named made-up paths
+// (wss://relay.cloistr.xyz/yonder): a refused address never counts, and a
+// list of nothing but path addresses counts for nothing.
+func (s *Server) countedRelays(ctx context.Context, relays []string) []string {
+	var out []string
+	plain := false
+	for _, r := range relays {
+		if refused, err := s.cache.IsRefused(ctx, r); err == nil && refused {
+			continue
+		}
+		if cache.PlainAddress(r) == "" {
+			plain = true
+		}
+		out = append(out, r)
+	}
+	if !plain {
+		return nil
+	}
+	return out
 }
